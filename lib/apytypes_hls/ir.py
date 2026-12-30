@@ -7,7 +7,13 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TextIO
 
-from apytypes import APyFixed, OverflowMode, QuantizationMode
+from apytypes import (
+    APyFixed,
+    APyFloat,
+    APyFloatQuantizationContext,
+    OverflowMode,
+    QuantizationMode,
+)
 
 
 @dataclass(frozen=True)
@@ -52,14 +58,66 @@ class FixedFormat:
     def from_bits(self, raw: int) -> APyFixed:
         return APyFixed(raw, int_bits=self.int_bits, frac_bits=self.frac_bits)
 
+    def from_float(self, number: int | float) -> APyFixed:
+        return APyFixed.from_float(number, self.int_bits, self.frac_bits)
+
     def __str__(self) -> str:
         return f"fixed<{self.int_bits},{self.frac_bits}>"
 
 
 @dataclass(frozen=True)
+class FloatFormat:
+    """Floating point with a sign bit, stored exponent and stored mantissa."""
+
+    exp_bits: int
+    man_bits: int
+    bias: int | None = None
+
+    def __post_init__(self):
+        if type(self.exp_bits) is not int or type(self.man_bits) is not int:
+            raise TypeError("floating-point widths must be integers")
+        if self.exp_bits < 1 or self.man_bits < 0:
+            raise ValueError(
+                "expected a positive exponent width and nonnegative mantissa width"
+            )
+        if self.bias is not None and (type(self.bias) is not int or self.bias < 0):
+            raise ValueError("bias must be a nonnegative integer")
+        # Use the library's width limits and resolve the default bias once.
+        zero = APyFloat.zero(self.exp_bits, self.man_bits, self.bias)
+        object.__setattr__(self, "bias", zero.bias)
+
+    @classmethod
+    def of(cls, value: APyFloat) -> FloatFormat:
+        return cls(value.exp_bits, value.man_bits, value.bias)
+
+    @property
+    def bits(self) -> int:
+        return 1 + self.exp_bits + self.man_bits
+
+    def from_bits(self, raw: int) -> APyFloat:
+        return APyFloat.from_bits(raw, self.exp_bits, self.man_bits, self.bias)
+
+    def from_float(self, number: int | float) -> APyFloat:
+        return APyFloat.from_float(number, self.exp_bits, self.man_bits, self.bias)
+
+    def __str__(self) -> str:
+        return f"float<{self.exp_bits},{self.man_bits},{self.bias}>"
+
+
+Scalar = APyFixed | APyFloat
+Format = FixedFormat | FloatFormat
+
+
+def scalar_format(value: Scalar) -> Format:
+    if isinstance(value, APyFloat):
+        return FloatFormat.of(value)
+    return FixedFormat.of(value)
+
+
+@dataclass(frozen=True)
 class Value:
     name: str
-    format: FixedFormat
+    format: Format
 
     def __str__(self) -> str:
         return f"%{self.name}"
@@ -77,6 +135,14 @@ ARITHMETIC = {
 }
 
 
+def float_binary(
+    opcode: str, left: APyFloat, right: APyFloat, mode: QuantizationMode
+) -> APyFloat:
+    """Perform exactly one rounded operation, restoring the caller's context."""
+    with APyFloatQuantizationContext(mode):
+        return ARITHMETIC[opcode](left, right)
+
+
 @dataclass(frozen=True)
 class Operation:
     opcode: str
@@ -91,14 +157,26 @@ class Operation:
     def label(self) -> str:
         if self.opcode == "cast":
             return f"cast {{quant={self.quantization.name}, overflow={self.overflow.name}}}"
+        if self.quantization is not None:
+            return f"{self.opcode} {{round={self.quantization.name}}}"
         if self.immediate is not None:
             return f"{self.opcode} {self.immediate}"
         return self.opcode
 
-    def evaluate(self, *args: APyFixed) -> APyFixed:
+    def evaluate(self, *args: Scalar) -> Scalar:
         fmt = self.result.format
         if self.opcode == "const":
             return fmt.from_bits(self.immediate)
+        if isinstance(fmt, FloatFormat):
+            if self.opcode == "fcast":
+                return args[0].cast(
+                    fmt.exp_bits, fmt.man_bits, fmt.bias, self.quantization
+                )
+            # Unary signs are exact; only binary arithmetic rounds.
+            opcode = self.opcode.removeprefix("f")
+            if opcode in ("neg", "pos"):
+                return ARITHMETIC[opcode](args[0])
+            return float_binary(opcode, args[0], args[1], self.quantization)
         if self.opcode == "cast":
             return args[0].cast(
                 fmt.int_bits, fmt.frac_bits, self.quantization, self.overflow
@@ -143,14 +221,14 @@ class Kernel:
                 lines.append(f'  "{src}" -> "{v}" [label="{index}"];')
         return "\n".join([*lines, f'  "{self.output}" -> "return";', "}"])
 
-    def evaluate(self, **inputs: APyFixed) -> APyFixed:
+    def evaluate(self, **inputs: Scalar) -> Scalar:
         """Replay the IR on new data without calling the original function."""
         if inputs.keys() != {v.name for v in self.inputs}:
             raise ValueError("input names do not match the compiled kernel")
         for v in self.inputs:
             x = inputs[v.name]
-            if not isinstance(x, APyFixed) or FixedFormat.of(x) != v.format:
-                raise ValueError(f"{v.name} must be an APyFixed with format {v.format}")
+            if not isinstance(x, (APyFixed, APyFloat)) or scalar_format(x) != v.format:
+                raise ValueError(f"{v.name} must have format {v.format}")
         for op in self.operations:
             inputs[op.result.name] = op.evaluate(*(inputs[v.name] for v in op.operands))
         return inputs[self.output.name]

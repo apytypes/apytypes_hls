@@ -1,9 +1,10 @@
 # apytypes_hls
 
-Compile a straight-line [APyTypes](https://github.com/apytypes/apytypes)
-fixed-point function into a typed dataflow graph and Vitis HLS C++. The
-original function remains executable as a bit-accurate reference. Compilation
-uses the input **formats**, not the sample values, and does not run the function.
+Compile straight-line [APyTypes](https://github.com/apytypes/apytypes)
+scalar functions into typed dataflow graphs. Inspect and replay fixed-point
+and floating-point kernels, or export supported fixed-point kernels to Vitis
+HLS C++. Compilation uses the input **formats**, not the sample values, and
+does not run the original function.
 
 ## Quick start
 
@@ -12,6 +13,7 @@ With Python 3.10 or later, from the repository root:
 ```sh
 python -m pip install -e .
 python examples/filter_step.py
+python examples/mixed_precision.py
 ```
 
 Define the function in a Python file so the compiler can read its source:
@@ -55,7 +57,54 @@ func @filter_step(%x: fixed<3,5>, %a: fixed<2,4>, %b: fixed<3,5>) {
 - `kernel.draw_graph()` returns Graphviz DOT text. Neither Graphviz nor Vitis
   is needed to compile, inspect or replay a kernel.
 
-## Current scope
+## Floating-point scalars
+
+Pass `APyFloat` samples or `hls.FloatFormat(exp_bits, man_bits, bias=None)`.
+The IR shows `float<E,M,B>`: exponent width, stored mantissa width and bias.
+The sign bit makes the total width `1 + E + M`. An omitted bias defaults
+to `2**(E - 1) - 1`.
+
+```python
+import apytypes_hls as hls
+
+
+def multiply_add(u, v, c):
+    return u * v + c
+
+
+half = hls.FloatFormat(5, 10)
+bf16 = hls.FloatFormat(8, 7)
+kernel = hls.compile(multiply_add, inputs={"u": half, "v": half, "c": bf16})
+kernel.print_ir()
+```
+
+```text
+func @multiply_add(%u: float<5,10,15>, %v: float<5,10,15>, %c: float<8,7,127>) {
+  %0 = fmul {round=TIES_EVEN} %u, %v : float<5,10,15>
+  %1 = fadd {round=TIES_EVEN} %0, %c : float<8,10,127>
+  return %1
+}
+```
+
+The product rounds to binary16 **before** the addition produces a 19-bit
+result. The [runnable example](examples/mixed_precision.py) shows why:
+for `(1 + 2**-6) * (1 - 2**-6) - 1`, ties-to-even gives zero and rounding
+toward zero gives `-2**-11`. A fused operation would give `-2**-12`.
+
+The compiler captures the active floating-point mode at compilation, or
+you can supply `float_quantization=` to `hls.compile`. Inline
+`APyFloatQuantizationContext` blocks override it locally. Arithmetic and casts
+replay with their recorded modes even when the caller's mode changes.
+An explicit `cast(quantization=...)` takes precedence. Numeric literals and
+`APyFloat.from_float` use ties-to-even. Raw constants from `APyFloat.from_bits`
+retain their bit patterns.
+
+Supported operations include unary signs, `+`, `-`, `*`, `/`, `cast` and
+the four standard-format cast helpers. Operands may have different floating
+formats and custom biases. Direct arithmetic between `APyFloat` and
+`APyFixed` is not supported.
+
+## Fixed-point scalars
 
 The frontend supports scalar `APyFixed` inputs, constants, local assignments,
 unary signs, addition, subtraction, multiplication, division, constant shifts
@@ -67,17 +116,24 @@ ambient fixed-point cast settings. When compiling under a different entry
 policy, pass `quantization=` and/or `overflow=` to `hls.compile`. Inline
 `with APyFixedCastContext(...):` blocks override these settings field by
 field. Explicit cast arguments take precedence. Construct contexts directly
-in the `with` statement: [saved contexts can change the outer cast policy in
-APyTypes 0.5.1](docs/apyfixed-cast-context.md).
+in the `with` statement: saved contexts can change the outer cast policy in
+APyTypes 0.5.1.
+
+## Export and limitations
 
 The Vitis exporter supports `WRAP` and `SAT` with `TRN`, `TRN_ZERO`, `RND`,
 `RND_ZERO`, `RND_INF`, `RND_MIN_INF` and `RND_CONV` and their equivalent
 APyTypes names. It rejects division and unmapped policies rather than
 assuming C++ expression semantics match APyTypes.
 
+Floating-point C++ export raises `hls.CompileError`:
+[Vitis `ap_float`](https://docs.amd.com/r/en-US/ug1399-vitis-hls/Arbitrary-Precision-Floating-Point-Library-ap_float-int-W-int-E) can
+flush subnormals to zero, so even a matching width and rounding mode do not
+guarantee bit-exact results.
+
 Unsupported syntax raises `hls.CompileError`. Branches, loops, arrays,
-floating point, saved contexts, stochastic rounding, scheduling, MLIR and RTL
-generation are outside this first implementation. See the
+saved contexts, stochastic rounding, scheduling, MLIR and RTL generation
+are outside this implementation. See the
 [design and implementation plan](APYTYPES_HLS.md) for the roadmap.
 
 ## Testing

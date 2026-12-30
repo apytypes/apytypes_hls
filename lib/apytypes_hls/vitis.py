@@ -1,6 +1,6 @@
 """Vitis HLS C++ emission for signed scalar fixed-point kernels."""
 
-from .ir import CompileError, FixedFormat, Kernel
+from .ir import CompileError, FloatFormat, Format, Kernel
 
 _BINARY = {"mul": "*", "add": "+", "sub": "-"}
 _QUANTIZATION = {
@@ -37,11 +37,23 @@ _RESERVED = set(
 )
 
 
-def _type(fmt: FixedFormat) -> str:
-    return f"ap_fixed<{fmt.bits}, {fmt.int_bits}>"
+def _type(fmt: Format, *modes: str) -> str:
+    if isinstance(fmt, FloatFormat):
+        raise CompileError("Vitis floating-point ports are not supported")
+    params = ", ".join((str(fmt.bits), str(fmt.int_bits), *modes))
+    return f"ap_fixed<{params}>"
 
 
 def emit_cpp(kernel: Kernel) -> str:
+    # Even nearest-even ap_float arithmetic can flush subnormals. Samples
+    # cannot prove that all runtime inputs and intermediates are normal.
+    for op in kernel.operations:
+        if isinstance(op.result.format, FloatFormat):
+            raise CompileError(
+                f"no bit-exact Vitis floating-point lowering for {op.label()} "
+                f"with {op.result.format}: ap_float does not preserve subnormals",
+                op.location,
+            )
     names = {v: v.name for v in kernel.inputs}
     for name in [kernel.name, *names.values()]:
         if not name.isascii() or name in _RESERVED or "__" in name:
@@ -77,9 +89,7 @@ def emit_cpp(kernel: Kernel) -> str:
             overflow = _OVERFLOW.get(op.overflow.name)
             if not quant or not overflow:
                 raise CompileError(f"unsupported Vitis {op.label()}", op.location)
-            expr = (
-                f"ap_fixed<{fmt.bits}, {fmt.int_bits}, {quant}, {overflow}>({args[0]})"
-            )
+            expr = f"{_type(fmt, quant, overflow)}({args[0]})"
         else:
             raise CompileError(f"unsupported Vitis operation: {op.opcode}", op.location)
         lines.append(f"{decl} = {expr};")

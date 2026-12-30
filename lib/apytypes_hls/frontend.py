@@ -10,16 +10,29 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import apytypes
-from apytypes import APyFixed, APyFixedCastContext, OverflowMode, QuantizationMode
+from apytypes import (
+    APyFixed,
+    APyFixedCastContext,
+    APyFloat,
+    APyFloatQuantizationContext,
+    OverflowMode,
+    QuantizationMode,
+    get_float_quantization_mode,
+)
 
 from .ir import (
     ARITHMETIC,
     CompileError,
     FixedFormat,
+    FloatFormat,
+    Format,
     Kernel,
     Operation,
+    Scalar,
     SourceLocation,
     Value,
+    float_binary,
+    scalar_format,
 )
 
 _BINARY = {
@@ -35,10 +48,30 @@ _STATIC = {
     ast.Mod: operator.mod,
     ast.Pow: operator.pow,
 }
-_SYMBOLS = (
+_FLOAT_CONSTRUCTORS = {
+    "from_float": APyFloat.from_float,
+    "from_number": APyFloat.from_number,
+    "from_bits": APyFloat.from_bits,
+    "zero": APyFloat.zero,
+    "inf": APyFloat.inf,
+    "nan": APyFloat.nan,
+}
+_FLOAT_CASTS = {
+    "cast_to_half": (5, 10),
+    "cast_to_bfloat16": (8, 7),
+    "cast_to_single": (8, 23),
+    "cast_to_double": (11, 52),
+}
+_CONSTRUCTORS = (
     APyFixed,
     APyFixed.from_float,
+    APyFloat,
+    *_FLOAT_CONSTRUCTORS.values(),
+)
+_SYMBOLS = (
+    *_CONSTRUCTORS,
     APyFixedCastContext,
+    APyFloatQuantizationContext,
     QuantizationMode,
     OverflowMode,
 )
@@ -64,17 +97,38 @@ class _CastPolicy:
         )
 
 
+def _float_mode(mode: QuantizationMode) -> QuantizationMode:
+    if not isinstance(mode, QuantizationMode):
+        raise TypeError("expected a static QuantizationMode")
+    if mode.name.startswith("STOCH_"):
+        raise ValueError("stochastic quantization requires random state")
+    return mode
+
+
+@dataclass(frozen=True)
+class _FloatContext:
+    quantization: QuantizationMode
+    seed: int | None = None
+
+    def __post_init__(self):
+        _float_mode(self.quantization)
+        # Validate constructor arguments without entering the native context.
+        APyFloatQuantizationContext(self.quantization, self.seed)
+
+
 def compile(
     func: Callable,
     *,
-    inputs: Mapping[str, APyFixed | FixedFormat],
+    inputs: Mapping[str, Scalar | Format],
     quantization: QuantizationMode = QuantizationMode.TRN,
     overflow: OverflowMode = OverflowMode.WRAP,
+    float_quantization: QuantizationMode | None = None,
 ) -> Kernel:
-    """Compile a source-backed function. Entry cast policies are explicit.
+    """Compile a source-backed function using only its input formats.
 
     APyTypes does not expose getters for the ambient fixed-point cast context.
-    Supply non-default entry settings here; contexts inside func are parsed.
+    Supply non-default fixed-point entry settings here. Floating arithmetic
+    captures the ambient mode unless float_quantization is supplied.
     """
     if not inspect.isfunction(func):
         raise CompileError("expected a Python function")
@@ -100,28 +154,47 @@ def compile(
     params = []
     for name in names:
         sample = inputs[name]
-        fmt = FixedFormat.of(sample) if isinstance(sample, APyFixed) else sample
-        if not isinstance(fmt, FixedFormat):
-            raise CompileError(f"{name} must be an APyFixed or FixedFormat")
+        fmt = (
+            scalar_format(sample)
+            if isinstance(sample, (APyFixed, APyFloat))
+            else sample
+        )
+        if not isinstance(fmt, (FixedFormat, FloatFormat)):
+            raise CompileError(
+                f"{name} must be an APyFixed, APyFloat, FixedFormat or FloatFormat"
+            )
         params.append(Value(name, fmt))
     if quantization is None or overflow is None:
         raise CompileError("both entry cast policies must be specified")
+    if float_quantization is None:
+        float_quantization = get_float_quantization_mode()
+    elif not isinstance(float_quantization, QuantizationMode):
+        raise CompileError("float_quantization must be a QuantizationMode")
     frontend = _Frontend(
-        func, first, lines, source, params, _CastPolicy(quantization, overflow)
+        func,
+        first,
+        lines,
+        source,
+        params,
+        _CastPolicy(quantization, overflow),
+        float_quantization,
     )
     result = frontend.block(definition.body)
     if result is None:
-        raise frontend.error(definition, "expected a fixed-point return value")
+        raise frontend.error(
+            definition, "expected an APyFixed or APyFloat return value"
+        )
     return Kernel(definition.name, tuple(params), tuple(frontend.ops), result)
 
 
 class _Frontend(ast.NodeVisitor):
-    def __init__(self, func, first, lines, source, params, policy):
+    def __init__(self, func, first, lines, source, params, policy, float_mode):
         self.filename = func.__code__.co_filename
         self.first = first
         self.lines = lines
         self.source_lines = source.splitlines()
         self.policy = policy
+        self.float_mode = float_mode
         closure = inspect.getclosurevars(func)
         self.constants = {**closure.globals, **closure.nonlocals}
         self.env = {v.name: v for v in params}
@@ -150,7 +223,7 @@ class _Frontend(ast.NodeVisitor):
         raise self.error(node, f"unsupported syntax: {type(node).__name__}")
 
     def emit(self, node, opcode, operands, prototype, **attrs):
-        result = Value(str(len(self.ops)), FixedFormat.of(prototype))
+        result = Value(str(len(self.ops)), scalar_format(prototype))
         self.ops.append(
             Operation(opcode, operands, result, self.location(node), **attrs)
         )
@@ -175,7 +248,7 @@ class _Frontend(ast.NodeVisitor):
     def visit_Return(self, node):
         value = self.visit(node.value) if node.value else None
         if not isinstance(value, Value):
-            raise self.error(node, "expected a fixed-point return value")
+            raise self.error(node, "expected an APyFixed or APyFloat return value")
         return value
 
     def visit_Assign(self, node):
@@ -198,20 +271,27 @@ class _Frontend(ast.NodeVisitor):
         )
 
     def visit_With(self, node):
-        outer = self.policy
+        outer = self.policy, self.float_mode
         for item in node.items:
             if not isinstance(item.context_expr, ast.Call):
                 raise self.error(
                     item.context_expr, "saved cast contexts are not supported"
                 )
             context = self.visit(item.context_expr)
-            if not isinstance(context, _CastPolicy) or item.optional_vars:
+            if item.optional_vars:
                 raise self.error(
-                    item.context_expr, "expected APyFixedCastContext without 'as'"
+                    item.context_expr, "context bindings are not supported"
                 )
-            self.policy = context.resolve(self.policy)
+            if isinstance(context, _CastPolicy):
+                self.policy = context.resolve(self.policy)
+            elif isinstance(context, _FloatContext):
+                self.float_mode = context.quantization
+            else:
+                raise self.error(
+                    item.context_expr, "expected an APyTypes arithmetic context"
+                )
         result = self.block(node.body)
-        self.policy = outer
+        self.policy, self.float_mode = outer
         return result
 
     def visit_Name(self, node):
@@ -219,11 +299,11 @@ class _Frontend(ast.NodeVisitor):
             return self.env[node.id]
         if node.id in self.constants:
             value = self.constants[node.id]
-            if isinstance(value, APyFixed):
+            if isinstance(value, (APyFixed, APyFloat)):
                 self.env[node.id] = self.constant(node, value)
                 return self.env[node.id]
             if (
-                type(value) in (int, float, type(None))
+                type(value) in (bool, int, float, type(None))
                 or isinstance(value, (QuantizationMode, OverflowMode))
                 or value is apytypes
                 or any(value is obj for obj in _SYMBOLS)
@@ -232,23 +312,33 @@ class _Frontend(ast.NodeVisitor):
         raise self.error(node, f"unresolved or unsupported name: {node.id}")
 
     def visit_Constant(self, node):
-        if type(node.value) not in (int, float, type(None)):
+        if type(node.value) not in (bool, int, float, type(None)):
             raise self.error(node, "unsupported constant")
         return node.value
 
     def visit_Attribute(self, node):
         base = self.visit(node.value)
-        if isinstance(base, Value) and node.attr in ("bits", "int_bits", "frac_bits"):
-            return getattr(base.format, node.attr)
+        if isinstance(base, Value):
+            fields = (
+                ("exp_bits", "man_bits", "bias")
+                if isinstance(base.format, FloatFormat)
+                else ("int_bits", "frac_bits")
+            )
+            if node.attr == "bits" or node.attr in fields:
+                return getattr(base.format, node.attr)
         if base is apytypes and node.attr in (
             "APyFixed",
             "APyFixedCastContext",
+            "APyFloat",
+            "APyFloatQuantizationContext",
             "QuantizationMode",
             "OverflowMode",
         ):
             return getattr(apytypes, node.attr)
         if base is APyFixed and node.attr == "from_float":
             return APyFixed.from_float
+        if base is APyFloat and node.attr in _FLOAT_CONSTRUCTORS:
+            return _FLOAT_CONSTRUCTORS[node.attr]
         if (
             base is QuantizationMode or base is OverflowMode
         ) and node.attr in base.__members__:
@@ -261,9 +351,10 @@ class _Frontend(ast.NodeVisitor):
             raise self.error(node, "unsupported unary operator")
         value = self.visit(node.operand)
         if isinstance(value, Value):
-            return self.emit(
-                node, opcode, (value,), ARITHMETIC[opcode](value.format.from_bits(0))
-            )
+            proto = ARITHMETIC[opcode](value.format.from_bits(0))
+            if isinstance(value.format, FloatFormat):
+                opcode = "f" + opcode
+            return self.emit(node, opcode, (value,), proto)
         if type(value) in (float, int):
             return ARITHMETIC[opcode](value)
         raise self.error(node, "expected a numeric operand")
@@ -282,6 +373,8 @@ class _Frontend(ast.NodeVisitor):
         if opcode in ("shl", "shr"):
             if not isinstance(left, Value) or type(right) is not int:
                 raise self.error(node, "shift distance must be a static integer")
+            if isinstance(left.format, FloatFormat):
+                raise self.error(node, "shifts require a fixed-point operand")
             proto = ARITHMETIC[opcode](left.format.from_bits(0), right)
             return self.emit(node, opcode, (left,), proto, immediate=right)
         # APyTypes converts Python numbers to the other operand's format first.
@@ -298,29 +391,54 @@ class _Frontend(ast.NodeVisitor):
                 right.format,
             )
         if not isinstance(left, Value) or not isinstance(right, Value):
-            raise self.error(node, "expected fixed-point operands")
+            raise self.error(node, "expected APyFixed or APyFloat operands")
+        if type(left.format) is not type(right.format):
+            raise self.error(
+                node, "mixed APyFixed and APyFloat arithmetic is not supported"
+            )
+        if isinstance(left.format, FloatFormat):
+            mode = _float_mode(self.float_mode)
+            # Let APyTypes combine exponent, mantissa and bias independently.
+            proto = float_binary(
+                opcode, left.format.from_bits(0), right.format.from_bits(1), mode
+            )
+            return self.emit(
+                node, "f" + opcode, (left, right), proto, quantization=mode
+            )
         # A nonzero raw divisor works even in formats that cannot represent 1.0.
         proto = ARITHMETIC[opcode](left.format.from_bits(0), right.format.from_bits(1))
         return self.emit(node, opcode, (left, right), proto)
 
     def literal(self, node, number, fmt):
-        return self.constant(
-            node, APyFixed.from_float(number, fmt.int_bits, fmt.frac_bits)
-        )
+        return self.constant(node, fmt.from_float(number))
 
     def visit_Call(self, node):
         if any(kw.arg is None for kw in node.keywords):
             raise self.error(node, "keyword unpacking is not supported")
-        cast = isinstance(node.func, ast.Attribute) and node.func.attr == "cast"
+        cast = isinstance(node.func, ast.Attribute) and (
+            node.func.attr == "cast" or node.func.attr in _FLOAT_CASTS
+        )
         callee = self.visit(node.func.value if cast else node.func)
         args = [self.visit(a) for a in node.args]
         kwargs = {kw.arg: self.visit(kw.value) for kw in node.keywords}
         if any(isinstance(v, Value) for v in (*args, *kwargs.values())):
             raise self.error(node, "constructor and cast arguments must be static")
-        if cast and isinstance(callee, Value):
+        if cast:
+            if not isinstance(callee, Value):
+                raise self.error(node, "a cast requires an APyFixed or APyFloat value")
+            if node.func.attr in _FLOAT_CASTS:
+                if not isinstance(callee.format, FloatFormat):
+                    raise self.error(node, "floating-point cast requires an APyFloat")
+                return self.float_cast(
+                    node, callee, *_FLOAT_CASTS[node.func.attr], None, *args, **kwargs
+                )
+            if isinstance(callee.format, FloatFormat):
+                return self.float_cast(node, callee, *args, **kwargs)
             return self.cast(node, callee, *args, **kwargs)
-        if callee is APyFixed or callee is APyFixed.from_float:
+        if any(callee is constructor for constructor in _CONSTRUCTORS):
             return self.constant(node, callee(*args, **kwargs))
+        if callee is APyFloatQuantizationContext:
+            return _FloatContext(*args, **kwargs)
         if callee is APyFixedCastContext:
             policy = _CastPolicy(*args, **kwargs)
             if policy.quantization is None and policy.overflow is None:
@@ -329,6 +447,13 @@ class _Frontend(ast.NodeVisitor):
                 )
             return policy
         raise self.error(node, "unsupported function call")
+
+    def float_cast(
+        self, node, value, /, exp_bits=None, man_bits=None, bias=None, quantization=None
+    ):
+        mode = _float_mode(self.float_mode if quantization is None else quantization)
+        proto = value.format.from_bits(0).cast(exp_bits, man_bits, bias, mode)
+        return self.emit(node, "fcast", (value,), proto, quantization=mode)
 
     def cast(
         self,

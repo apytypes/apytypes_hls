@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "apytypes_hls"
 version = "0.1.0"
-description = "Inspect fixed-point APyTypes kernels and generate high-level synthesis code"
+description = "Inspect fixed- and floating-point APyTypes kernels and generate fixed-point HLS code"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
