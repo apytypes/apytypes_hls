@@ -4,7 +4,7 @@ import math
 
 from apytypes import QuantizationMode
 
-from ._c_common import emit_block, finish, output_ports, temporary_prefix
+from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
 from .ir import BoolFormat, CompileError, FloatFormat, IndexFormat, Kernel, Operation
 
 _BINARY = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
@@ -27,8 +27,9 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
     for op in kernel.scalar_operations():
         if isinstance(op.result.format, (BoolFormat, IndexFormat)):
             continue
-        if op.result.format != fmt or (
-            op.opcode != "from_index" and any(v.format != fmt for v in op.operands)
+        if op.result.word != fmt or (
+            op.opcode not in ("from_index", "load")
+            and any(v.word != fmt for v in op.operands)
         ):
             raise CompileError(
                 f"{target}: floating-point export requires one format throughout the kernel",
@@ -44,7 +45,7 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
                 )
             rounding = mode
     if any(
-        v.format != fmt and not isinstance(v.format, (BoolFormat, IndexFormat))
+        v.word != fmt and not isinstance(v.format, (BoolFormat, IndexFormat))
         for v in kernel.inputs
     ):
         raise CompileError(f"{target}: floating-point ports must all have format {fmt}")
@@ -72,7 +73,7 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
             return "long long"
         return "bool" if isinstance(v.format, BoolFormat) else ctype
 
-    params = [f"{port(v)} {v.name}" for v in kernel.inputs]
+    params = input_ports(kernel, port)
     result_type, destinations = output_ports(kernel, prefix, params, port, cpp=False)
     lines = [
         comment,

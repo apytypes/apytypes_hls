@@ -15,20 +15,33 @@ from dataclasses import dataclass
 import apytypes
 from apytypes import (
     APyFixed,
+    APyFixedAccumulatorContext,
+    APyFixedArray,
     APyFixedCastContext,
     APyFloat,
+    APyFloatAccumulatorContext,
+    APyFloatArray,
     APyFloatQuantizationContext,
     OverflowMode,
     QuantizationMode,
     get_float_quantization_mode,
 )
 
+from ._arrays import (
+    ARRAY_CONSTRUCTORS,
+    ARRAY_TYPES,
+    Accumulator,
+    ArrayLowering,
+    check_directives,
+    is_array,
+)
 from .directives import _IterationLimit, max_iterations
 from .directives import range as hls_range
 from .ir import (
     ARITHMETIC,
     COMPARISONS,
     INDEX_ARITHMETIC,
+    ArrayFormat,
     BoolFormat,
     CheckBound,
     Comparison,
@@ -44,9 +57,11 @@ from .ir import (
     Operation,
     Region,
     SourceLocation,
+    Store,
     Value,
     _leaves,
     _map_tuple,
+    _walk,
     float_binary,
     scalar_format,
 )
@@ -185,6 +200,12 @@ _INDEX_CONSTRUCTORS = (
 )
 _SYMBOLS = (
     *_CONSTRUCTORS,
+    *ARRAY_CONSTRUCTORS,
+    apytypes.convolve,
+    apytypes.ConvolutionMode,
+    APyFixedAccumulatorContext,
+    APyFloatAccumulatorContext,
+    len,
     range,
     hls_range,
     enumerate,
@@ -262,7 +283,10 @@ def _function_source(func):
 def compile(
     func: Callable,
     *,
-    inputs: Mapping[str, APyFixed | APyFloat | bool | Format | type[int]],
+    inputs: Mapping[
+        str,
+        APyFixed | APyFloat | APyFixedArray | APyFloatArray | bool | Format | type[int],
+    ],
     static: Mapping[str, int] | None = None,
     quantization: QuantizationMode = QuantizationMode.TRN,
     overflow: OverflowMode = OverflowMode.WRAP,
@@ -273,11 +297,14 @@ def compile(
     Parameters
     ----------
     func : callable
-        Scalar function with readable Python source.
+        Function with readable Python source.
     inputs : mapping
-        Map runtime parameters to an APyFixed, APyFloat or bool sample, a
-        format, or the type bool or int. Use IndexFormat for explicit integer
-        bounds; int means a signed 32-bit port. Sample values are ignored.
+        Map parameters to :class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat`,
+        :class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyFloatArray` or
+        Boolean samples, or to formats such as :class:`~apytypes_hls.ArrayFormat`.
+        Only formats and shapes are read. Use :class:`~apytypes_hls.IndexFormat`
+        for bounded integer indices, ``int`` for a signed 32-bit port or
+        ``bool`` for a Boolean port.
     static : mapping, optional
         Integer parameters bound at compile time, e.g. cast widths.
         These parameters are not ports and must not also appear in inputs.
@@ -329,13 +356,17 @@ def compile(
             fmt = BoolFormat()
         elif sample is int:
             fmt = IndexFormat(-(1 << 31), (1 << 31) - 1)
+        elif isinstance(sample, ARRAY_TYPES):
+            fmt = ArrayFormat.of(sample)
         elif isinstance(sample, (APyFixed, APyFloat, bool)):
             fmt = scalar_format(sample)
         else:
             fmt = sample
-        if not isinstance(fmt, (FixedFormat, FloatFormat, BoolFormat, IndexFormat)):
+        if not isinstance(
+            fmt, (FixedFormat, FloatFormat, BoolFormat, IndexFormat, ArrayFormat)
+        ):
             raise CompileError(
-                f"{name} must be an APyFixed, APyFloat, bool, int type, FixedFormat, FloatFormat, BoolFormat or IndexFormat"
+                f"{name} must be an APyFixed, APyFloat, APyTypes array, bool, int type, FixedFormat, FloatFormat, ArrayFormat, BoolFormat or IndexFormat"
             )
         params.append(Value(name, fmt))
     if quantization is None or overflow is None:
@@ -363,17 +394,25 @@ def compile(
         if type(value) is int:
             return frontend.index_operand(definition, value, frontend.ops)
         if not isinstance(value, Value):
-            raise frontend.error(definition, "expected a scalar return value")
+            raise frontend.error(definition, "expected a scalar or array return value")
         return value
 
-    if flow.returned is not True:
-        raise frontend.error(
-            definition, "expected an APyFixed, APyFloat, bool or int return value"
-        )
-    result = _map_tuple(flow.value, output)
-    if not list(_leaves(result)):
-        raise frontend.error(definition, "empty tuple return value")
-    return Kernel(definition.name, tuple(params), tuple(frontend.ops), result)
+    directives = getattr(func, "__hls_memory__", ())
+    if flow.value is None and any(
+        isinstance(op, Store) and op.memory in params for op in _walk(frontend.ops)
+    ):
+        result = ()
+    elif flow.returned is not True or flow.value is None:
+        raise frontend.error(definition, "expected a scalar or array return value")
+    else:
+        result = _map_tuple(flow.value, output)
+        if not list(_leaves(result)):
+            raise frontend.error(definition, "empty tuple return value")
+    kernel = Kernel(
+        definition.name, tuple(params), tuple(frontend.ops), result, directives
+    )
+    check_directives(kernel)
+    return kernel
 
 
 def _target_names(target):
@@ -468,7 +507,7 @@ class _Flow:
         return _Flow(self.returned, self.returned, self.returned, self.value)
 
 
-class _Frontend(ast.NodeVisitor):
+class _Frontend(ArrayLowering, ast.NodeVisitor):
     def __init__(self, func, first, lines, source, params, policy, float_mode):
         self.filename = func.__code__.co_filename
         self.first = first
@@ -476,6 +515,7 @@ class _Frontend(ast.NodeVisitor):
         self.source_lines = source.splitlines()
         self.policy = policy
         self.float_mode = float_mode
+        self.accumulators = {}
         closure = inspect.getclosurevars(func)
         self.constants = {**closure.builtins, **closure.globals, **closure.nonlocals}
         self.env = {v.name: v for v in params}
@@ -675,6 +715,8 @@ class _Frontend(ast.NodeVisitor):
         return link(0, self.visit(node.left))
 
     def compare(self, node, symbol, left, right, lhs, rhs):
+        if is_array(left) or is_array(right):
+            raise self.error(node, "compare individual array elements")
         if self.is_boolean(left) or self.is_boolean(right):
             if not (self.is_boolean(left) and self.is_boolean(right)):
                 raise self.error(node, "cannot compare Boolean and numeric values")
@@ -738,13 +780,13 @@ class _Frontend(ast.NodeVisitor):
 
     def capture(self, env, run):
         """Compile a region with isolated bindings but globally unique SSA names."""
-        outer = self.env, self.ops, self.policy, self.float_mode
+        outer = self.env, self.ops, self.policy, self.float_mode, self.accumulators
         self.env, self.ops = env.copy(), []
         try:
             result = run()
             return self.ops, self.env, result
         finally:
-            self.env, self.ops, self.policy, self.float_mode = outer
+            self.env, self.ops, self.policy, self.float_mode, self.accumulators = outer
 
     def join_format(self, node, a, b):
         if a == b:
@@ -827,12 +869,21 @@ class _Frontend(ast.NodeVisitor):
             return result
 
         left, right, results = [], [], []
+        bindings = []
         shapes = []
         flat = []
         for a, b in pairs:
             shapes.append(a)
             flat.extend(scalars(a, b))
         for a, b in flat:
+            if is_array(a) or is_array(b):
+                if a == b:
+                    # The branches changed the contents, not the memory identity.
+                    bindings.append(a)
+                    continue
+                raise self.error(
+                    node, "runtime selection of array references is not supported"
+                )
             if (
                 _index(a)
                 and isinstance(b, Value)
@@ -865,6 +916,7 @@ class _Frontend(ast.NodeVisitor):
             left.append(widen(yes, a, fmt))
             right.append(widen(no, b, fmt))
             results.append(self.fresh(fmt))
+            bindings.append(results[-1])
         self.ops.append(
             If(
                 test,
@@ -874,7 +926,7 @@ class _Frontend(ast.NodeVisitor):
                 loc,
             )
         )
-        leaves = iter(results)
+        leaves = iter(bindings)
         return [_map_tuple(shape, lambda _: next(leaves)) for shape in shapes]
 
     def visit_If(self, node):
@@ -1018,7 +1070,16 @@ class _Frontend(ast.NodeVisitor):
     def merge_paths(self, node, test, then_path, else_path):
         yes, then_env, a = then_path
         no, else_env, b = else_path
+        if (
+            a.returned is not False
+            and b.returned is not False
+            and (a.value is None) != (b.value is None)
+        ):
+            raise self.error(node, "cannot mix empty and nonempty return values")
         if a.returned is True and b.returned is True:
+            if a.value is None:
+                self.merge(node, test, yes, no, [])
+                return _Flow(True, True, True)
             value = self.merge(node, test, yes, no, [(a.value, b.value)])[0]
             return _Flow(True, True, True, value)
 
@@ -1028,6 +1089,10 @@ class _Frontend(ast.NodeVisitor):
                 return _map_tuple(value, lambda v: inactive(ops, v))
             if not isinstance(value, Value):
                 return value
+            if is_array(value):
+                raise self.error(
+                    node, "array references cannot escape a conditional region"
+                )
             if _index(value):
                 return self.index_operand(node, value.format.lower, ops)
             zero = self.fresh(value.format)
@@ -1099,6 +1164,15 @@ class _Frontend(ast.NodeVisitor):
 
     def visit_Pass(self, node):
         pass
+
+    def visit_Expr(self, node):
+        if (
+            isinstance(node.value, ast.Call)
+            and self.helper(node.value.func) is not None
+        ):
+            self.visit(node.value)
+            return
+        self.generic_visit(node)
 
     def loop_range(self, node):
         if not isinstance(node, ast.Call):
@@ -1182,6 +1256,9 @@ class _Frontend(ast.NodeVisitor):
         def sequence(values):
             if type(values) is range:
                 return fixed_range(values)
+            if is_array(values):
+                n = values.format.shape[0]
+                return _Series(n, n, 1, lambda pos: self.load(node, values, (pos,)))
             if not isinstance(values, tuple):
                 raise self.error(node, "expected a bounded range or tuple")
             # Heterogeneous elements cannot share a dynamic hardware type.
@@ -1609,6 +1686,9 @@ class _Frontend(ast.NodeVisitor):
         initial = tuple(
             item for k in carried for item in _leaves(env[k]) if isinstance(item, Value)
         )
+        if any(is_array(v) for v in initial):
+            # Rebinding a memory reference is not scalar SSA feedback.
+            raise _ChangingFeedback
         arguments = tuple(self.fresh(v.format) for v in initial)
         args = iter(arguments)
         for key in carried:
@@ -1703,6 +1783,8 @@ class _Frontend(ast.NodeVisitor):
         for value in _leaves((flow.skip, flow.stop, flow.returned, flow.value)):
             if isinstance(value, Value) and value not in yields:
                 yields.append(value)
+        if any(is_array(v) for v in yields):
+            raise _ChangingFeedback
         body = Region(tuple(ops), tuple(yields))
         results = tuple(self.fresh(v.format) for v in body.outputs)
         self.ops.extend(prefix)
@@ -1743,13 +1825,13 @@ class _Frontend(ast.NodeVisitor):
 
     def visit_Return(self, node):
         value = self.visit(node.value) if node.value else None
+        if value is None:
+            return _Flow(True, True, True)
         if self.is_boolean(value):
             value = self.boolean_value(node.value, value, self.ops)
         # A numeric literal can take its format from the opposite return.
         if not isinstance(value, (Value, tuple)) and type(value) not in (int, float):
-            raise self.error(
-                node, "expected an APyFixed, APyFloat, bool or int return value"
-            )
+            raise self.error(node, "expected a scalar or array return value")
         return _Flow(True, True, True, value)
 
     def visit_Assign(self, node):
@@ -1792,11 +1874,19 @@ class _Frontend(ast.NodeVisitor):
         return value
 
     def bind(self, target, value):
+        if isinstance(target, ast.Subscript):
+            memory, pos = self.subscript(target)
+            self.store(target, memory, pos, value)
+            return
         if isinstance(target, ast.Name):
             self.env[target.id] = value
             return
         if not isinstance(target, (ast.Tuple, ast.List)):
             raise self.error(target, "expected a local name or unpacking target")
+        if is_array(value):
+            value = tuple(
+                self.load(target, value, (i,)) for i in range(value.format.shape[0])
+            )
         if not isinstance(value, (tuple, range)):
             raise self.error(target, "cannot unpack a scalar")
         items = target.elts
@@ -1820,8 +1910,25 @@ class _Frontend(ast.NodeVisitor):
 
     visit_List = visit_Tuple
 
+    def subscript(self, node):
+        value = self.visit(node.value)
+        if isinstance(node.slice, ast.Slice):
+            raise self.error(node, "array slices are not supported")
+        index = self.visit(node.slice)
+        return value, index if isinstance(index, tuple) else (index,)
+
     def visit_Subscript(self, node):
-        value, index = self.visit(node.value), self.visit(node.slice)
+        value, pos = self.subscript(node)
+        if is_array(value):
+            if len(pos) < len(value.format.shape):
+                # APyTypes partial indexing makes a copy, not a mutable view.
+                return self.array_map(
+                    node,
+                    value.format.shape[len(pos) :],
+                    lambda tail: self.load(node, value, pos + tail),
+                )
+            return self.load(node, value, pos)
+        index = pos[0] if len(pos) == 1 else pos
         if not isinstance(value, (tuple, range)) or type(index) is not int:
             raise self.error(node, "expected a tuple and a static integer index")
         if not -len(value) <= index < len(value):
@@ -1829,13 +1936,23 @@ class _Frontend(ast.NodeVisitor):
         return value[index]
 
     def visit_AugAssign(self, node):
+        if isinstance(node.target, ast.Subscript):
+            memory, pos = self.subscript(node.target)
+            if not is_array(memory):
+                raise self.error(node, "expected an array assignment target")
+            old = self.load(node.target, memory, pos)
+            self.store(
+                node, memory, pos, self.binary(node, old, self.visit(node.value))
+            )
+            return
         if not isinstance(node.target, ast.Name) or isinstance(
             node.op, (ast.LShift, ast.RShift)
         ):
             raise self.error(node, "mutating assignments are not supported")
-        self.env[node.target.id] = self.binary(
-            node, self.visit(node.target), self.visit(node.value)
-        )
+        current = self.visit(node.target)
+        if is_array(current):
+            raise self.error(node, "use explicit element stores for array updates")
+        self.env[node.target.id] = self.binary(node, current, self.visit(node.value))
 
     def while_bound(self, node):
         """Prove progress from a mandatory integer update and a necessary guard."""
@@ -1926,7 +2043,7 @@ class _Frontend(ast.NodeVisitor):
         return self.bounded_loop(node, range(limit), 1, None)
 
     def visit_With(self, node):
-        outer = self.policy, self.float_mode
+        outer = self.policy, self.float_mode, self.accumulators
         for item in node.items:
             if not isinstance(item.context_expr, ast.Call):
                 raise self.error(
@@ -1954,12 +2071,15 @@ class _Frontend(ast.NodeVisitor):
                 self.policy = context.resolve(self.policy)
             elif isinstance(context, _FloatContext):
                 self.float_mode = context.quantization
+            elif isinstance(context, Accumulator):
+                _float_mode(context.quantization)
+                self.accumulators = {**self.accumulators, type(context.format): context}
             else:
                 raise self.error(
                     item.context_expr, "expected an APyTypes arithmetic context"
                 )
         result = self.block(node.body)
-        self.policy, self.float_mode = outer
+        self.policy, self.float_mode, self.accumulators = outer
         return result
 
     def visit_Name(self, node):
@@ -1969,6 +2089,9 @@ class _Frontend(ast.NodeVisitor):
             value = self.constants[node.id]
             if type(value) is range:
                 return value
+            if isinstance(value, ARRAY_TYPES):
+                self.env[node.id] = self.array_literal(node, value, readonly=True)
+                return self.env[node.id]
             if type(value) is tuple:
 
                 def element(v):
@@ -1985,7 +2108,9 @@ class _Frontend(ast.NodeVisitor):
                 return self.env[node.id]
             if (
                 type(value) in (bool, int, float, type(None))
-                or isinstance(value, (QuantizationMode, OverflowMode))
+                or isinstance(
+                    value, (QuantizationMode, OverflowMode, apytypes.ConvolutionMode)
+                )
                 or value is apytypes
                 or any(value is obj for obj in _SYMBOLS)
             ):
@@ -2004,14 +2129,29 @@ class _Frontend(ast.NodeVisitor):
         if base is sys.modules[__package__] and node.attr == "max_iterations":
             return max_iterations
         if isinstance(base, Value) and not self.is_boolean(base) and not _index(base):
+            if is_array(base):
+                if node.attr == "shape":
+                    return base.format.shape
+                if node.attr == "ndim":
+                    return len(base.format.shape)
             fields = (
                 ("exp_bits", "man_bits", "bias")
-                if isinstance(base.format, FloatFormat)
+                if isinstance(base.word, FloatFormat)
                 else ("int_bits", "frac_bits")
             )
             if node.attr == "bits" or node.attr in fields:
-                return getattr(base.format, node.attr)
+                return getattr(base.word, node.attr)
         if base is apytypes and node.attr in (
+            "zeros",
+            "ones",
+            "zeros_like",
+            "ones_like",
+            "convolve",
+            "ConvolutionMode",
+            "APyFixedArray",
+            "APyFloatArray",
+            "APyFixedAccumulatorContext",
+            "APyFloatAccumulatorContext",
             "APyFixed",
             "APyFixedCastContext",
             "APyFloat",
@@ -2020,12 +2160,23 @@ class _Frontend(ast.NodeVisitor):
             "OverflowMode",
         ):
             return getattr(apytypes, node.attr)
+        if base in ARRAY_TYPES and node.attr in (
+            "zeros",
+            "ones",
+            "from_float",
+            "from_bits",
+        ):
+            method = getattr(base, node.attr, None)
+            if method is not None:
+                return method
         if base is APyFixed and node.attr == "from_float":
             return APyFixed.from_float
         if base is APyFloat and node.attr in _FLOAT_CONSTRUCTORS:
             return _FLOAT_CONSTRUCTORS[node.attr]
         if (
-            base is QuantizationMode or base is OverflowMode
+            base is QuantizationMode
+            or base is OverflowMode
+            or base is apytypes.ConvolutionMode
         ) and node.attr in base.__members__:
             return base.__members__[node.attr]
         raise self.error(node, f"unsupported attribute: {node.attr}")
@@ -2048,6 +2199,15 @@ class _Frontend(ast.NodeVisitor):
         if not opcode:
             raise self.error(node, "unsupported unary operator")
         value = self.visit(node.operand)
+        if is_array(value):
+
+            def unary(pos):
+                item = self.load(node, value, pos)
+                proto = ARITHMETIC[opcode](item.format.from_bits(0))
+                code = "f" + opcode if isinstance(item.format, FloatFormat) else opcode
+                return self.emit(node, code, (item,), proto)
+
+            return self.array_map(node, value.format.shape, unary)
         if _index(value):
             return (
                 value if opcode == "pos" else self.index_binary(node, "isub", 0, value)
@@ -2067,6 +2227,8 @@ class _Frontend(ast.NodeVisitor):
         return self.binary(node, self.visit(node.left), self.visit(node.right))
 
     def binary(self, node, left, right):
+        if is_array(left) or is_array(right):
+            return self.array_binary(node, left, right)
         if self.is_boolean(left) or self.is_boolean(right):
             raise self.error(node, "Boolean arithmetic is not supported")
         opcode = _BINARY.get(type(node.op))
@@ -2201,6 +2363,8 @@ class _Frontend(ast.NodeVisitor):
 
     def inline(self, node, func):
         """Compile a helper's body with fresh locals and the caller's cast policy."""
+        if getattr(func, "__hls_memory__", ()):
+            raise self.error(node, "memory directives apply only to top-level ports")
         if func in self.call_stack:
             chain = " -> ".join(f.__name__ for f in (*self.call_stack, func))
             raise self.error(node, f"recursive call: {chain}")
@@ -2241,6 +2405,7 @@ class _Frontend(ast.NodeVisitor):
                     func, first, lines, source, (), self.policy, self.float_mode
                 )
             child.call_stack = (*self.call_stack, func)
+            child.accumulators = self.accumulators
             child.sources = self.sources
             child.implicit_ints = self.implicit_ints
             child.next_id = self.next_id
@@ -2257,7 +2422,10 @@ class _Frontend(ast.NodeVisitor):
                     child.env[name] = child.visit(ref)
                     del child.constants[name]
             flow = child.block(definition.body)
-            if flow.returned is not True:
+            if flow.returned is not True and not (
+                flow.returned is False
+                and any(isinstance(op, Store) for op in _walk(child.ops))
+            ):
                 raise child.error(
                     definition, "helper must return a value on every path"
                 )
@@ -2279,7 +2447,14 @@ class _Frontend(ast.NodeVisitor):
         cast = isinstance(node.func, ast.Attribute) and (
             node.func.attr == "cast" or node.func.attr in _FLOAT_CASTS
         )
-        callee = self.visit(node.func.value if cast else node.func)
+        method = isinstance(node.func, ast.Attribute) and node.func.attr in (
+            "sum",
+            "copy",
+            "convolve",
+        )
+        callee = self.visit(node.func.value if cast or method else node.func)
+        if method and callee is apytypes and node.func.attr == "convolve":
+            callee = apytypes.convolve
         if callee is range or callee is hls_range:
             indices, _, bounds = self.loop_range(node)
             if bounds is not None:
@@ -2287,8 +2462,45 @@ class _Frontend(ast.NodeVisitor):
                     node, "a dynamic range must be used directly in a loop"
                 )
             return indices
-        args = [self.visit(a) for a in node.args]
-        kwargs = {kw.arg: self.visit(kw.value) for kw in node.keywords}
+
+        def argument(arg):
+            if (
+                (
+                    callee is apytypes.convolve
+                    or (method and node.func.attr == "convolve")
+                )
+                and isinstance(arg, ast.Constant)
+                and type(arg.value) is str
+            ):
+                return arg.value
+            return self.visit(arg)
+
+        args = [argument(a) for a in node.args]
+        kwargs = {kw.arg: argument(kw.value) for kw in node.keywords}
+        if callee is len:
+            if len(args) != 1 or kwargs:
+                raise self.error(node, "expected len(array)")
+            if is_array(args[0]):
+                return args[0].format.shape[0]
+            if isinstance(args[0], (tuple, range)):
+                return len(args[0])
+            raise self.error(node, "expected an array, tuple or range")
+        if any(callee is fn for fn in ARRAY_CONSTRUCTORS):
+            return self.array_constructor(node, callee, args, kwargs)
+        if callee is apytypes.convolve:
+            return self.convolve(node, *args, **kwargs)
+        if method:
+            if not is_array(callee):
+                raise self.error(node, "expected an APyTypes array")
+            if node.func.attr == "sum":
+                return self.array_sum(node, callee, *args, **kwargs)
+            if node.func.attr == "convolve":
+                return self.convolve(node, callee, *args, **kwargs)
+            if args or kwargs:
+                raise self.error(node, "copy takes no arguments")
+            return self.array_map(
+                node, callee.format.shape, lambda pos: self.load(node, callee, pos)
+            )
         if callee is max_iterations:
             return max_iterations(*args, **kwargs)
         index = None
@@ -2323,19 +2535,43 @@ class _Frontend(ast.NodeVisitor):
                 or _index(callee)
             ):
                 raise self.error(node, "a cast requires an APyFixed or APyFloat value")
-            if node.func.attr in _FLOAT_CASTS:
-                if not isinstance(callee.format, FloatFormat):
-                    raise self.error(node, "floating-point cast requires an APyFloat")
-                return self.float_cast(
-                    node, callee, *_FLOAT_CASTS[node.func.attr], None, *args, **kwargs
+
+            def convert(value):
+                if node.func.attr in _FLOAT_CASTS:
+                    if not isinstance(value.format, FloatFormat):
+                        raise self.error(
+                            node, "floating-point cast requires an APyFloat"
+                        )
+                    return self.float_cast(
+                        node,
+                        value,
+                        *_FLOAT_CASTS[node.func.attr],
+                        None,
+                        *args,
+                        **kwargs,
+                    )
+                fn = (
+                    self.float_cast
+                    if isinstance(value.format, FloatFormat)
+                    else self.cast
                 )
-            if isinstance(callee.format, FloatFormat):
-                return self.float_cast(node, callee, *args, **kwargs)
-            return self.cast(node, callee, *args, **kwargs)
+                return fn(node, value, *args, **kwargs)
+
+            if is_array(callee):
+                return self.array_map(
+                    node,
+                    callee.format.shape,
+                    lambda pos: convert(self.load(node, callee, pos)),
+                )
+            return convert(callee)
         if any(callee is constructor for constructor in _CONSTRUCTORS):
             return self.constant(node, callee(*args, **kwargs))
         if callee is APyFloatQuantizationContext:
             return _FloatContext(*args, **kwargs)
+        if callee is APyFixedAccumulatorContext:
+            return Accumulator.fixed(*args, **kwargs)
+        if callee is APyFloatAccumulatorContext:
+            return Accumulator.floating(self.float_mode, *args, **kwargs)
         if callee is APyFixedCastContext:
             policy = _CastPolicy(*args, **kwargs)
             if policy.quantization is None and policy.overflow is None:

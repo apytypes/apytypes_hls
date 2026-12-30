@@ -2,7 +2,7 @@
 
 from apytypes import QuantizationMode
 
-from ._c_common import emit_block, finish, output_ports, temporary_prefix
+from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
 from .ir import (
     BoolFormat,
     CompileError,
@@ -76,14 +76,14 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
     # Check operations first so failures point at the offending expression.
     formats = set()
     for op in kernel.scalar_operations():
-        fmt = op.result.format
+        fmt = op.result.word
         formats.add(type(fmt))
         if isinstance(fmt, FloatFormat):
             _check_float(fmt, allow_flush_to_zero, op)
     for v in kernel.inputs:
-        formats.add(type(v.format))
-        if isinstance(v.format, FloatFormat):
-            _check_float(v.format, allow_flush_to_zero)
+        formats.add(type(v.word))
+        if isinstance(v.word, FloatFormat):
+            _check_float(v.word, allow_flush_to_zero)
 
     headers = []
     reserved = {"ap_fixed", "ap_ufixed", "ap_int", "ap_uint"}
@@ -99,15 +99,27 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
         )
     names = {v: v.name for v in kernel.inputs}
     prefix = temporary_prefix(kernel, reserved=reserved)
-    params = [f"{_type(v.format)} {v.name}" for v in kernel.inputs]
+    params = input_ports(kernel, lambda v: _type(v.word), vitis=True)
     result_type, destinations = output_ports(
-        kernel, prefix, params, lambda v: _type(v.format)
+        kernel, prefix, params, lambda v: _type(v.word)
     )
     lines = [
         *headers,
         "",
         f"{result_type} {kernel.name}({', '.join(params)}) {{",
     ]
+
+    for d in kernel.memory_directives:
+        if d.dim is not None:
+            factor = f" factor={d.factor}" if d.factor else ""
+            lines.append(
+                f"    #pragma HLS ARRAY_PARTITION variable={d.port} type={d.kind}{factor} dim={d.dim}"
+            )
+        else:
+            storage = f" storage_type={d.storage_type}" if d.storage_type else ""
+            lines.append(
+                f"    #pragma HLS INTERFACE mode={d.kind} port={d.port}{storage}"
+            )
 
     def scalar(op, name, args):
         fmt = op.result.format
@@ -144,5 +156,5 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
             raise CompileError(f"unsupported Vitis operation: {op.opcode}", op.location)
         lines.append(f"{decl} = {expr};")
 
-    emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
+    emit_block(kernel, lines, names, prefix, lambda v: _type(v.word), scalar)
     return finish(kernel, lines, destinations, names.__getitem__)

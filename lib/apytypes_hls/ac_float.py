@@ -1,7 +1,7 @@
 """Algorithmic C floating-point export for finite, normal arithmetic."""
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import emit_block, finish, output_ports, temporary_prefix
+from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
 from .ir import (
     BoolFormat,
     CompileError,
@@ -62,12 +62,12 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit ac_float operations with one destination rounding per IR result."""
     prefix = temporary_prefix(kernel, reserved=RESERVED | {"ac_float"})
     types = {
-        op.result: _type(op.result.format, op)
+        op.result: _type(op.result.word, op)
         for op in kernel.scalar_operations()
         if not isinstance(op.result.format, IndexFormat)
     }
-    types.update((v, _type(v.format)) for v in kernel.inputs)
-    params = [f"{types[v]} {v.name}" for v in kernel.inputs]
+    types.update((v, _type(v.word)) for v in kernel.inputs)
+    params = input_ports(kernel, types.__getitem__)
     lines = [
         "#include <ac_float.h>",
         "// Numeric ac_float ports, not packed APyFloat bits. Use finite normal",
@@ -77,7 +77,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     if target == "catapult":
         lines.append("#pragma hls_design top")
     result_type, destinations = output_ports(
-        kernel, prefix, params, lambda v: types.get(v) or _type(v.format)
+        kernel, prefix, params, lambda v: types.get(v) or _type(v.word)
     )
     lines.append(f"{result_type} {kernel.name}({', '.join(params)}) {{")
     names = {v: v.name for v in kernel.inputs}
@@ -118,5 +118,5 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
             )
         lines.append(f"    {decl} = {expr};")
 
-    emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
+    emit_block(kernel, lines, names, prefix, lambda v: _type(v.word), scalar)
     return finish(kernel, lines, destinations, names.__getitem__)

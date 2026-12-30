@@ -45,6 +45,7 @@ rounding rules, see the `APyTypes documentation <https://apytypes.org/>`_.
    :maxdepth: 2
 
    getting-started
+   arrays
    numerics
    auto_examples/index
    vitis

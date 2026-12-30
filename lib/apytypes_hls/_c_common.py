@@ -1,6 +1,7 @@
 """Names and structured control flow shared by the C and C++ exporters."""
 
 from .ir import (
+    ArrayFormat,
     BoolFormat,
     CheckBound,
     Comparison,
@@ -10,6 +11,7 @@ from .ir import (
     IndexFormat,
     Kernel,
     Operation,
+    Store,
     Value,
 )
 
@@ -51,22 +53,68 @@ def temporary_prefix(kernel: Kernel, *, reserved: set[str]) -> str:
     return prefix
 
 
+def _dimensions(fmt):
+    return "".join(f"[{n}]" for n in fmt.shape) if isinstance(fmt, ArrayFormat) else ""
+
+
+def input_ports(kernel, port, *, vitis=False):
+    """Keep array dimensions visible to interface inference, including depth."""
+    if kernel.memory_directives and not vitis:
+        raise CompileError("explicit memory directives require Vitis")
+    written = kernel.written_memories
+    params = []
+    for v in kernel.inputs:
+        const = (
+            "const " if isinstance(v.format, ArrayFormat) and v not in written else ""
+        )
+        params.append(f"{const}{port(v)} {v.name}{_dimensions(v.format)}")
+    return params
+
+
 def output_ports(kernel, prefix, params, port, *, cpp=True, reference=False):
     """Keep scalar returns; flatten tuple leaves to distinct output parameters."""
     multiple = isinstance(kernel.output, tuple)
-    if not multiple and not reference:
+    if (
+        not multiple
+        and not reference
+        and not isinstance(kernel.output.format, ArrayFormat)
+    ):
         return port(kernel.output), ["return"]
     destinations = []
     for i, v in enumerate(kernel.outputs):
         name = f"{prefix}out{i}" if multiple else f"{prefix}out"
+        if isinstance(v.format, ArrayFormat):
+            params.append(f"{port(v)} {name}{_dimensions(v.format)}")
+            destinations.append(name)
+            continue
         params.append(f"{port(v)}& {name}" if cpp else f"{port(v)} *{name}")
         destinations.append(f"{name} =" if cpp else f"*{name} =")
     return "void", destinations
 
 
+def _array_assignment(lines, fmt, dest, source):
+    suffix = ""
+    indent = "    "
+    for dim, n in enumerate(fmt.shape):
+        i = f"{dest}_i{dim}"
+        lines.append(f"{indent}for (long long {i} = 0; {i} < {n}; ++{i}) {{")
+        suffix += f"[{i}]"
+        indent += "    "
+    rhs = source + suffix if source else "0"
+    lines.append(f"{indent}{dest}{suffix} = {rhs};")
+    for _ in fmt.shape:
+        indent = indent[:-4]
+        lines.append(indent + "}")
+
+
 def finish(kernel, lines, destinations, expression):
     for dest, value in zip(destinations, kernel.outputs):
-        lines.append(f"    {dest} {expression(value)};")
+        if isinstance(value.format, ArrayFormat):
+            source = expression(value)
+            if source != dest:
+                _array_assignment(lines, value.format, dest, source)
+        else:
+            lines.append(f"    {dest} {expression(value)};")
     return "\n".join([*lines, "}", ""])
 
 
@@ -114,8 +162,27 @@ def _index_expr(op, names):
     return f"{b} == -1 ? 0 : {rem} + ({adjust} ? {b} : 0)"
 
 
-def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison):
+def emit_block(
+    kernel,
+    lines,
+    names,
+    prefix,
+    ctype,
+    scalar,
+    compare=_comparison,
+    *,
+    load_word=None,
+    store_word=None,
+    memory_type=None,
+):
     """Share control and parallel assignments; delegate numeric code to the target."""
+    # A returned local buffer can be written directly into its output port.
+    # Input memories retain their identity even when also returned.
+    buffers = {
+        v: f"{prefix}out{i}" if isinstance(kernel.output, tuple) else f"{prefix}out"
+        for i, v in enumerate(kernel.outputs)
+        if isinstance(v.format, ArrayFormat) and v not in kernel.inputs
+    }
 
     def predicate(test, location):
         if isinstance(test, Value):
@@ -165,7 +232,46 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
         for op in ops:
             if isinstance(op, CheckBound):
                 continue  # Replay-only assertion, not a hardware operation.
+            if isinstance(op, Store):
+                dst = names[op.memory] + "".join(f"[{names[i]}]" for i in op.indices)
+                src = names[op.value]
+                if store_word:
+                    src = store_word(src, op.value.format)
+                lines.append(f"    {dst} = {src};")
+                continue
             if isinstance(op, Operation):
+                if op.opcode in ("array", "rom"):
+                    v = op.result
+                    name = names[v] = prefix + v.name
+                    kind = (memory_type or ctype)(v)
+                    const = "const " if op.opcode == "rom" else ""
+                    items = [
+                        store_word(names[x], v.word) if store_word else names[x]
+                        for x in op.operands
+                    ]
+                    for n in reversed(v.format.shape):
+                        items = [
+                            "{" + ", ".join(items[i : i + n]) + "}"
+                            for i in range(0, len(items), n)
+                        ]
+                    lines.append(
+                        f"    {const}{kind} {name}{_dimensions(v.format)} = {items[0]};"
+                    )
+                    continue
+                if op.opcode in ("zeros", "alloc"):
+                    v = op.result
+                    name = names[v] = buffers.get(v, prefix + v.name)
+                    if v not in buffers:
+                        kind = (memory_type or ctype)(v)
+                        lines.append(f"    {kind} {name}{_dimensions(v.format)};")
+                    if op.opcode == "zeros":
+                        _array_assignment(lines, v.format, name, None)
+                    continue
+                if op.opcode == "load":
+                    src, *indices = op.operands
+                    expr = names[src] + "".join(f"[{names[i]}]" for i in indices)
+                    declare(op.result, load_word(expr, src.word) if load_word else expr)
+                    continue
                 if isinstance(op.result.format, IndexFormat):
                     if op.result.format.bits > 64:
                         raise CompileError(

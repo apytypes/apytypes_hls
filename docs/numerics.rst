@@ -4,9 +4,10 @@ Formats, casts and rounding
 What the compiler accepts
 -------------------------
 
-Write a function with named scalar inputs. Return an
+Write a function with named scalar or :doc:`array <arrays>` inputs. Return an
 :class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat`, Boolean, integer
-or a nonempty tuple of such results.
+array, or a nonempty tuple of such results. A kernel that writes an array
+port can also omit the return statement.
 Local assignments, unary signs, ``+``, ``-``,
 ``*``, ``/`` and ``.cast()`` work for both numeric families. Python
 numbers in binary expressions convert to the other operand's format first.
@@ -16,7 +17,7 @@ floating point in one operation.
 Cast arguments and shift distances must be known at compile time. For
 example, ``x.cast(frac_bits=x.frac_bits - 1)`` uses format information,
 whereas a shift by another scalar input depends on runtime data.
-Arrays and stochastic rounding are not supported.
+Stochastic rounding is not supported.
 A :class:`~apytypes_hls.CompileError` identifies the
 offending source location when available.
 
@@ -212,9 +213,9 @@ so elements can have different formats. You can also unpack an iterator
 directly into targets when its length is static.
 
 Replay preserves nested tuple results. :attr:`~apytypes_hls.Kernel.outputs`
-lists the scalar leaves from left to right. For tuple results, generated
+lists the leaves from left to right. For tuple results, generated
 functions return ``void`` and append one output parameter per leaf
-(C pointers or C++ references). XLS concatenates the raw bits with the
+(C pointers or C++ references for scalars, arrays for memories). XLS concatenates the raw bits with the
 first leaf in the most significant bits. Scalar return conventions are
 unchanged.
 

@@ -3,7 +3,7 @@
 from apytypes import QuantizationMode
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import emit_block, finish, output_ports, temporary_prefix
+from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
 from ._fixed_common import check_saturation
 from .ir import (
     BoolFormat,
@@ -49,24 +49,25 @@ def _cast(op: Operation, arg: str) -> str:
 def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit a typed function, preserving the binary point of every result."""
     prefix = temporary_prefix(kernel, reserved=RESERVED)
-    uses_fixed = any(isinstance(v.format, FixedFormat) for v in kernel.inputs)
+    uses_fixed = any(isinstance(v.word, FixedFormat) for v in kernel.inputs)
     for op in kernel.scalar_operations():
-        uses_fixed |= isinstance(op.result.format, FixedFormat)
-        if isinstance(op.result.format, FloatFormat):
+        uses_fixed |= isinstance(op.result.word, FixedFormat)
+        if isinstance(op.result.word, FloatFormat):
             raise CompileError(
                 "ac_fixed cannot export floating-point operations", op.location
             )
-    if any(isinstance(v.format, FloatFormat) for v in kernel.inputs):
+    if any(isinstance(v.word, FloatFormat) for v in kernel.inputs):
         raise CompileError("ac_fixed cannot export floating-point ports")
 
     lines = ["#include <ac_fixed.h>", ""] if uses_fixed else []
-    params = [f"{_type(v.format)} {v.name}" for v in kernel.inputs]
+    params = input_ports(kernel, lambda v: _type(v.word))
     result_type, destinations = output_ports(
         kernel,
         prefix,
         params,
-        lambda v: _type(v.format),
+        lambda v: _type(v.word),
         reference=target == "bambu"
+        and bool(kernel.outputs)
         and isinstance(kernel.outputs[0].format, FixedFormat),
     )
     if target == "catapult":
@@ -103,5 +104,5 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
             )
         lines.append(f"{decl} = {expr};")
 
-    emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
+    emit_block(kernel, lines, names, prefix, lambda v: _type(v.word), scalar)
     return finish(kernel, lines, destinations, names.__getitem__)

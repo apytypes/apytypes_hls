@@ -1,8 +1,16 @@
 """Fixed-point C with portable unsigned words or exact-width Clang integers."""
 
-from ._c_common import emit_block, finish, output_ports, temporary_prefix
+from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
 from ._fixed_common import integer_rounding
-from .ir import BoolFormat, CompileError, FloatFormat, IndexFormat, Kernel, Operation
+from .ir import (
+    ArrayFormat,
+    BoolFormat,
+    CompileError,
+    FloatFormat,
+    IndexFormat,
+    Kernel,
+    Operation,
+)
 
 
 def _uint(bits: int) -> str:
@@ -184,16 +192,16 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     ]:
         if isinstance(value.format, IndexFormat):
             continue
-        if isinstance(value.format, FloatFormat):
+        if isinstance(value.word, FloatFormat):
             raise CompileError(
                 f"{target}: no bit-exact floating-point lowering for {value}", loc
             )
-        if value.format.bits > 64:
+        if value.word.bits > 64:
             raise CompileError(
-                f"{target}: {value} needs {value.format.bits} bits; C backend supports at most 64",
+                f"{target}: {value} needs {value.word.bits} bits; C backend supports at most 64",
                 loc,
             )
-        widest = max(widest, value.format.bits)
+        widest = max(widest, value.word.bits)
     bitint = target == "dynamatic" and widest <= 32 and not force_c99
     ctype = _bitint if bitint else _uint
     emitter = _BitIntEmitter(32) if bitint else _Emitter(32 if widest <= 32 else 64)
@@ -203,9 +211,9 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
             return "long long"
         return "bool" if isinstance(fmt, BoolFormat) else ctype(fmt.bits)
 
-    params = [f"{port(v.format)} {v.name}" for v in kernel.inputs]
+    params = input_ports(kernel, lambda v: port(v.word))
     result_type, destinations = output_ports(
-        kernel, prefix, params, lambda v: port(v.format), cpp=False
+        kernel, prefix, params, lambda v: port(v.word), cpp=False
     )
     lines = [
         f"/* {target}: {kernel.name}.c; ports contain raw two's-complement bits. */",
@@ -219,7 +227,7 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     ]
     names = {}
     for i, v in enumerate(kernel.inputs):
-        if bitint or isinstance(v.format, (BoolFormat, IndexFormat)):
+        if bitint or isinstance(v.format, (BoolFormat, IndexFormat, ArrayFormat)):
             names[v] = v.name
             continue
         raw = f"({_uint(emitter.word)}){v.name}"
@@ -239,6 +247,12 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
             ctype=_bitint(op.result.format.bits) if bitint else "",
         )
 
+    def load_word(expr, fmt):
+        return _extend(f"({_uint(emitter.word)}){expr}", fmt.bits, emitter.word)
+
+    def store_word(expr, fmt):
+        return f"{expr} & {_hex((1 << fmt.bits) - 1)}"
+
     emit_block(
         kernel,
         emitter.lines,
@@ -247,13 +261,16 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         lambda v: _bitint(v.format.bits) if bitint else _uint(emitter.word),
         scalar,
         emitter.compare,
+        memory_type=lambda v: port(v.word),
+        load_word=None if bitint else load_word,
+        store_word=None if bitint else store_word,
     )
 
     def output(v):
         result = names[v]
         out = v.format
         if (
-            not isinstance(out, (BoolFormat, IndexFormat))
+            not isinstance(out, (BoolFormat, IndexFormat, ArrayFormat))
             and not bitint
             and out.bits < emitter.word
         ):

@@ -14,6 +14,7 @@ from .ir import (
     Instruction,
     Kernel,
     Operation,
+    Store,
     Value,
 )
 
@@ -62,6 +63,7 @@ class _Bits:
 class _Emitter:
     def __init__(self, kernel: Kernel):
         self.values: dict[Value, _Bits] = {}
+        self.written = kernel.written_memories
         taken = {"out"}  # codegen_main's return port
         for v in kernel.inputs:
             name = _identifier(v.name, taken)
@@ -209,13 +211,39 @@ class _Emitter:
             result = self.node(n, f"sub({quotient}, {correction})")
         return self.resize(result, width)
 
+    def offset(self, memory, indices):
+        # Row-major packing, element zero at the least significant end.
+        width = memory.format.bits.bit_length()
+        offset = self.resize(self.values[indices[0]], width)
+        for n, i in zip(memory.format.shape[1:], indices[1:]):
+            row = self.node(width, f"umul({offset}, {self.literal(width, n)})")
+            offset = self.node(
+                width, f"add({row}, {self.resize(self.values[i], width)})"
+            )
+        stride = self.literal(width, memory.word.bits)
+        return self.node(width, f"umul({offset}, {stride})")
+
     def scalar(self, op: Operation) -> _Bits:
         fmt = op.result.format
         if isinstance(fmt, IndexFormat):
             return self.index(op)
-        if isinstance(fmt, FloatFormat):
+        if isinstance(op.result.word, FloatFormat):
             raise CompileError("XLS does not support floating point", op.location)
         code = op.opcode
+        if code in ("zeros", "alloc"):
+            return self.literal(fmt.bits, 0)
+        if code in ("array", "rom"):
+            items = [self.values[x] for x in reversed(op.operands)]
+            if len(items) == 1:
+                return items[0]
+            return self.node(fmt.bits, f"concat({', '.join(map(str, items))})")
+        if code == "load":
+            memory, *indices = op.operands
+            start = self.offset(memory, indices)
+            return self.node(
+                fmt.bits,
+                f"dynamic_bit_slice({self.values[memory]}, {start}, width={fmt.bits})",
+            )
         if code == "const":
             return self.literal(fmt.bits, op.immediate)
         x = self.values[op.operands[0]]
@@ -241,13 +269,26 @@ class _Emitter:
         for op in operations:
             if isinstance(op, CheckBound):
                 continue  # Replay-only assertion, not a hardware operation.
-            if isinstance(op, Operation):
+            if isinstance(op, Store):
+                memory = self.values[op.memory]
+                start = self.offset(op.memory, op.indices)
+                self.values[op.memory] = self.node(
+                    memory.width,
+                    f"bit_slice_update({memory}, {start}, {self.values[op.value]})",
+                )
+            elif isinstance(op, Operation):
                 self.values[op.result] = self.scalar(op)
             elif isinstance(op, If):
                 c = op.condition
                 test = self.values[c] if isinstance(c, Value) else self.compare(c)
+                before = {v: self.values[v] for v in self.written if v in self.values}
                 self.block(op.then_body.operations)
+                then = {v: self.values[v] for v in before}
+                self.values.update(before)
                 self.block(op.else_body.operations)
+                for v in before:
+                    if then[v] != self.values[v]:
+                        self.values[v] = self.select(test, then[v], self.values[v])
                 for result, a, b in zip(
                     op.results, op.then_body.outputs, op.else_body.outputs
                 ):
@@ -266,11 +307,21 @@ class _Emitter:
                             width, index % (1 << width)
                         )
                     self.values.update(zip(op.arguments, outputs))
+                    before = (
+                        {v: self.values[v] for v in self.written if v in self.values}
+                        if stopped is not None
+                        else {}
+                    )
                     self.block(op.body.operations)
                     current = [self.values[v] for v in op.body.outputs]
                     # The exiting iteration commits its updates. Freeze all
                     # yields, including the exit index and result, thereafter.
                     if stopped is not None:
+                        for v, old in before.items():
+                            if self.values[v] != old:
+                                self.values[v] = self.select(
+                                    stopped, old, self.values[v]
+                                )
                         current = [
                             self.select(stopped, old, new)
                             for old, new in zip(outputs, current)
@@ -289,19 +340,27 @@ class _Emitter:
 def emit_ir(kernel: Kernel) -> str:
     """Emit one combinational XLS function with raw, exact-width ports."""
     name = _identifier(kernel.name, set())
-    if any(isinstance(v.format, FloatFormat) for v in kernel.inputs):
+    if kernel.memory_directives:
+        raise CompileError("explicit memory directives require Vitis")
+    if any(isinstance(v.word, FloatFormat) for v in kernel.inputs):
         raise CompileError("XLS does not support floating-point ports")
     emitter = _Emitter(kernel)
+    params = ", ".join(
+        f"{emitter.values[v]}: bits[{v.format.bits}]" for v in kernel.inputs
+    )
     emitter.block(kernel.operations)
     outputs = [emitter.values[v] for v in kernel.outputs]
+    # Pure XLS functions have no in-place ports. Expose final memory state.
+    outputs.extend(
+        emitter.values[v]
+        for v in kernel.inputs
+        if v in emitter.written and v not in kernel.outputs
+    )
     result = outputs[0]
     if len(outputs) > 1:
         result = emitter.node(
             sum(v.width for v in outputs), f"concat({', '.join(map(str, outputs))})"
         )
-    params = ", ".join(
-        f"{emitter.values[v]}: bits[{v.format.bits}]" for v in kernel.inputs
-    )
     # Even returning a parameter directly needs a return node in XLS IR.
     return "\n".join(
         [

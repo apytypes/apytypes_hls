@@ -5,8 +5,8 @@ keeping that function executable as a bit-accurate reference model. The compiler
 should tell the designer which operations it found, the word length at every
 intermediate result, and where quantization and overflow occur.
 
-**Status:** The [package](README.md) compiles and replays scalar functions with
-branches and bounded loops and exports C, C++ and Google XLS IR. Arrays, MLIR
+**Status:** The [package](README.md) compiles and replays scalar and array functions with
+branches and bounded loops and exports C, C++ and Google XLS IR. MLIR
 and general scheduling remain proposals. See the
 [implementation and verification plan](#implementation-and-verification-plan)
 for current test coverage and remaining work.
@@ -610,6 +610,11 @@ with hls.dataflow():
 
 ### A 32-tap FIR with local directives
 
+The [runnable FIR](examples/arrays.py) uses the implemented subset:
+array ports, cyclic partitioning and grouped iterations. The kernel marker,
+loop name and pipeline request below are proposals. See the
+[memory guide](docs/arrays.rst) for the interface and aliasing rules.
+
 Assume two length-32 arrays of Q(4,12) elements. Each product is Q(8,24);
 adding it to the Q(8,24) accumulator produces Q(9,24). The cast restores the
 accumulator format **on every iteration**, not just at the output.
@@ -763,6 +768,11 @@ floating-point addition and accumulator contexts.
   [Helper inlining](tests/test_inlining.py) preserves local scope, cast
   policies and source locations and rejects recursion.
 
+- **Arrays and reductions.** [Array tests](tests/test_arrays.py) cover typed
+  loads and stores, aliasing, local buffers, sums, matrix products, convolution,
+  accumulator contexts and the floating-point cancellation example. The
+  [XLS vectors](tests/test_portable.py) include a conditional memory update.
+
 ### Exporters and verification coverage
 
 | Target | Implemented | What the tests check |
@@ -789,10 +799,8 @@ For Bambu and Dynamatic, it checks that the top-level RTL file is nonempty.
 - [ ] **Stochastic rounding.** The compiler currently rejects stochastic modes.
   To support them, model random state explicitly and compare seeded sequences
   before and after unrolling.
-- [ ] **Arrays and reductions.** Add indexing, updates, reductions, matrix
-  multiplication and convolution. Check shapes, aliasing, operation order
-  and accumulator policies. Use the [dot-product cancellation example](#what-changes-inside-a-dot-product)
-  to distinguish wide accumulation from a final widening cast.
+- [ ] **Array extensions.** Support slices, broadcasting and floating-point
+  accumulator formats that cannot represent the inputs exactly.
 - [ ] **MLIR.** Emit and verify modules, lower arithmetic and control flow,
   and compare formats and raw bits against the same scalar and array vectors.
 - [ ] **Scheduling.** Build on the existing `hls.range` unroll and trip-count

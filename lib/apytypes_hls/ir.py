@@ -6,15 +6,21 @@ import operator
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import product
+from math import prod
 from typing import TextIO
 
 from apytypes import (
     APyFixed,
+    APyFixedArray,
     APyFloat,
+    APyFloatArray,
     APyFloatQuantizationContext,
     OverflowMode,
     QuantizationMode,
 )
+
+from .directives import _MemoryDirective
 
 
 @dataclass(frozen=True)
@@ -252,8 +258,65 @@ class IndexFormat:
         return f"index<{self.lower},{self.upper}>"
 
 
+Array = APyFixedArray | APyFloatArray
+
+
+@dataclass(frozen=True)
+class ArrayFormat:
+    """Describe a statically shaped memory, independent of its contents.
+
+    Parameters
+    ----------
+    element : :class:`~apytypes_hls.FixedFormat` or :class:`~apytypes_hls.FloatFormat`
+        Format of one word.
+    shape : int or tuple of int
+        Positive extents in Python indexing order. An integer denotes a vector.
+    """
+
+    element: FixedFormat | FloatFormat
+    shape: tuple[int, ...] | int
+
+    def __post_init__(self):
+        if not isinstance(self.element, (FixedFormat, FloatFormat)):
+            raise TypeError("expected a fixed or floating-point element format")
+        if type(self.shape) is int:
+            object.__setattr__(self, "shape", (self.shape,))
+        if (
+            not isinstance(self.shape, tuple)
+            or not self.shape
+            or any(type(n) is not int or n <= 0 for n in self.shape)
+        ):
+            raise ValueError("array shape must have positive static integer dimensions")
+
+    @classmethod
+    def of(cls, value: Array) -> ArrayFormat:
+        """Read the shape and element format without inspecting sample data."""
+        if isinstance(value, APyFixedArray):
+            element = FixedFormat(value.int_bits, value.frac_bits)
+        elif isinstance(value, APyFloatArray):
+            element = FloatFormat(value.exp_bits, value.man_bits, value.bias)
+        else:
+            raise TypeError("expected an APyTypes array")
+        return cls(element, value.shape)
+
+    @property
+    def bits(self) -> int:
+        """Total bit count across all words."""
+        return prod(self.shape) * self.element.bits
+
+    def zeros(self) -> Array:
+        """Create a fresh zero-filled APyTypes array with this layout."""
+        f = self.element
+        if isinstance(f, FixedFormat):
+            return APyFixedArray.zeros(self.shape, f.int_bits, f.frac_bits)
+        return APyFloatArray.zeros(self.shape, f.exp_bits, f.man_bits, f.bias)
+
+    def __str__(self):
+        return str(self.element) + "".join(f"[{n}]" for n in self.shape)
+
+
 Scalar = APyFixed | APyFloat | bool | int
-Format = FixedFormat | FloatFormat | BoolFormat | IndexFormat
+Format = FixedFormat | FloatFormat | BoolFormat | IndexFormat | ArrayFormat
 
 
 def scalar_format(value: Scalar) -> Format:
@@ -275,12 +338,21 @@ class Value:
     ----------
     name : str
         Unique identifier within the kernel.
-    format : FixedFormat, FloatFormat, BoolFormat or IndexFormat
-        Numerical or logical representation of the value.
+    format : scalar or array format
+        A :class:`~apytypes_hls.FixedFormat`, :class:`~apytypes_hls.FloatFormat`,
+        :class:`~apytypes_hls.BoolFormat`, :class:`~apytypes_hls.IndexFormat`
+        or :class:`~apytypes_hls.ArrayFormat`.
     """
 
     name: str
     format: Format
+
+    @property
+    def word(self):
+        """Scalar format of one port word or memory element."""
+        return (
+            self.format.element if isinstance(self.format, ArrayFormat) else self.format
+        )
 
     def __str__(self) -> str:
         return f"%{self.name}"
@@ -363,20 +435,29 @@ class Operation:
             return f"{self.opcode} {self.immediate}"
         return self.opcode
 
-    def evaluate(self, *args: Scalar | int) -> Scalar | int:
+    def evaluate(self, *args: Scalar | Array) -> Scalar | Array:
         """Apply this instruction in operand order.
 
         Parameters
         ----------
-        *args : APyFixed, APyFloat, bool or int
-            One scalar per operand.
+        *args : scalar or array
+            One value per operand, in program order.
 
         Returns
         -------
-        APyFixed, APyFloat, bool or int
+        scalar or array
             Result in the inferred format.
         """
         fmt = self.result.format
+        if self.opcode == "load":
+            return args[0][args[1:]]
+        if self.opcode in ("zeros", "alloc"):
+            return fmt.zeros()
+        if self.opcode in ("array", "rom"):
+            memory = fmt.zeros()
+            for pos, value in zip(product(*(range(n) for n in fmt.shape)), args):
+                memory[pos] = value
+            return memory
         if isinstance(fmt, IndexFormat):
             if self.opcode == "iconst":
                 return self.immediate
@@ -493,7 +574,18 @@ class CheckBound:
     opcode = "check_bound"
 
 
-Instruction = Operation | If | For | CheckBound
+@dataclass(frozen=True)
+class Store:
+    """Write one word to a memory in program order, visible through all aliases."""
+
+    memory: Value
+    indices: tuple[Value, ...]
+    value: Value
+    location: SourceLocation
+    opcode = "store"
+
+
+Instruction = Operation | Store | If | For | CheckBound
 
 
 def _walk(ops: tuple[Instruction, ...]) -> Iterator[Instruction]:
@@ -526,6 +618,9 @@ def _leaves(value):
 
 def _print_block(ops, indent):
     for op in ops:
+        if isinstance(op, Store):
+            yield f"{indent}store {op.value}, {op.memory}[{_values(op.indices)}]"
+            continue
         if isinstance(op, Operation):
             expr = f"{op.label()} {_values(op.operands)}".rstrip()
             yield f"{indent}{op.result} = {expr} : {op.result.format}"
@@ -562,6 +657,9 @@ def _print_block(ops, indent):
 
 def _execute(ops, values):
     for op in ops:
+        if isinstance(op, Store):
+            values[op.memory][tuple(values[i] for i in op.indices)] = values[op.value]
+            continue
         if isinstance(op, Operation):
             values[op.result] = op.evaluate(*(values[v] for v in op.operands))
             continue
@@ -598,7 +696,7 @@ def _execute(ops, values):
 
 @dataclass(frozen=True)
 class Kernel:
-    """Represent a compiled scalar function.
+    """Represent a compiled function with scalar and memory ports.
 
     Parameters
     ----------
@@ -607,19 +705,27 @@ class Kernel:
     inputs : tuple of :class:`~apytypes_hls.Value`
         Parameters in signature order.
     operations : tuple
-        Top-level scalar operations, branches and loops in evaluation order.
-    output : Value or tuple
-        Returned value or nested tuple of scalar values.
+        Top-level operations, memory accesses, branches and loops in evaluation order.
+    output : :class:`~apytypes_hls.Value` or tuple
+        Returned value or nested tuple of values. Empty for a buffer-only kernel.
+    memory_directives : tuple, optional
+        Interface and partition requests for array ports.
     """
 
     name: str
     inputs: tuple[Value, ...]
     operations: tuple[Instruction, ...]
     output: Value | tuple
+    memory_directives: tuple[_MemoryDirective, ...] = ()
+
+    @property
+    def written_memories(self) -> frozenset[Value]:
+        """Memories that may be written on any path."""
+        return frozenset(op.memory for op in self.walk() if isinstance(op, Store))
 
     @property
     def outputs(self) -> tuple[Value, ...]:
-        """Scalar output ports in left-to-right order, including nested tuples."""
+        """Output ports in left-to-right order, including nested tuples."""
         return tuple(_leaves(self.output))
 
     def __str__(self) -> str:
@@ -669,6 +775,12 @@ class Kernel:
         for v in self.inputs:
             lines.append(f'  "{v}" [shape=box, label="{v} : {v.format}"];')
         for index, op in enumerate(self.walk()):
+            if isinstance(op, Store):
+                lines.append(f'  "store{index}" [shape=box, label="store"];')
+                for src in (op.value, *op.indices):
+                    lines.append(f'  "{src}" -> "store{index}";')
+                lines.append(f'  "store{index}" -> "{op.memory}" [label="write"];')
+                continue
             if isinstance(op, Operation):
                 v = op.result
                 lines.append(f'  "{v}" [label="{op.label()} : {v.format}"];')
@@ -716,17 +828,19 @@ class Kernel:
             lines.append(f'  "{value}" -> "return"{label};')
         return "\n".join([*lines, "}"])
 
-    def evaluate(self, **inputs: Scalar) -> Scalar | tuple:
+    def evaluate(self, **inputs: Scalar | Array) -> Scalar | Array | tuple | None:
         """Replay the IR using the recorded arithmetic modes.
 
         Parameters
         ----------
-        **inputs : APyFixed, APyFloat, bool or int
-            Runtime values keyed by port name. Integers must lie in the declared interval.
+        **inputs : scalar or array
+            Runtime values keyed by port name. Stores update the supplied
+            :class:`~apytypes.APyFixedArray` or :class:`~apytypes.APyFloatArray`
+            in place. Writable ports must not alias other ports.
 
         Returns
         -------
-        APyFixed, APyFloat, bool, int or tuple
+        scalar, array, tuple or None
             Result computed by the kernel, preserving tuple structure.
 
         Raises
@@ -737,9 +851,22 @@ class Kernel:
         """
         if inputs.keys() != {v.name for v in self.inputs}:
             raise ValueError("input names do not match the compiled kernel")
+        written = self.written_memories
         for v in self.inputs:
             x = inputs[v.name]
-            if isinstance(v.format, IndexFormat):
+            if isinstance(v.format, ArrayFormat):
+                if (
+                    not isinstance(x, (APyFixedArray, APyFloatArray))
+                    or ArrayFormat.of(x) != v.format
+                ):
+                    raise ValueError(f"{v.name} must have format {v.format}")
+                if v in written and any(
+                    other != v.name and y is x for other, y in inputs.items()
+                ):
+                    raise ValueError(
+                        f"writable memory {v.name} cannot alias another port"
+                    )
+            elif isinstance(v.format, IndexFormat):
                 if type(x) is not int or not v.format.lower <= x <= v.format.upper:
                     raise ValueError(f"{v.name} must be an integer in {v.format}")
             elif (
@@ -749,6 +876,8 @@ class Kernel:
                 raise ValueError(f"{v.name} must have format {v.format}")
         values = {v: inputs[v.name] for v in self.inputs}
         _execute(self.operations, values)
+        if not self.outputs:
+            return None
         return _map_tuple(self.output, values.__getitem__)
 
     def export_cpp(
@@ -833,6 +962,8 @@ class Kernel:
             two's-complement bits; Boolean ports carry one bit. Branches
             become selects and bounded loops are fully expanded.
             Tuple results concatenate :attr:`outputs` most significant first.
+            Array word zero occupies the low bits. Written inputs not already
+            returned are appended to the result in parameter order.
             Reserved names (including the output port ``out``) receive
             trailing underscores to keep the generated names distinct.
 

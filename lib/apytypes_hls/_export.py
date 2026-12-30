@@ -8,11 +8,11 @@ from .ir import FloatFormat, Kernel
 def _float_format(kernel: Kernel) -> FloatFormat | None:
     """A Boolean or integer result alone does not identify the arithmetic backend."""
     for value in (*kernel.outputs, *kernel.inputs):
-        if isinstance(value.format, FloatFormat):
-            return value.format
+        if isinstance(value.word, FloatFormat):
+            return value.word
     for op in kernel.scalar_operations():
-        if isinstance(op.result.format, FloatFormat):
-            return op.result.format
+        if isinstance(op.result.word, FloatFormat):
+            return op.result.word
     return None
 
 

@@ -1,6 +1,6 @@
 # apytypes_hls
 
-Compile [APyTypes](https://apytypes.org/) scalar functions
+Compile [APyTypes](https://apytypes.org/) scalar and array functions
 with branches and bounded loops into typed IR. Inspect and replay fixed-point
 and floating-point kernels. Generate source for Bambu, Catapult, Dynamatic, Google XLS
 or Vitis HLS. Compilation uses
@@ -61,6 +61,29 @@ func @filter_step(%x: fixed<3,5>, %a: fixed<2,4>, %b: fixed<3,5>) {
   `kernel.operation_counts()` counts IR operations, not hardware resources.
 - `kernel.draw_graph()` returns Graphviz DOT text. Neither Graphviz nor Vitis
   is needed to compile, inspect or replay a kernel.
+
+## Arrays and memory ports
+
+Pass an `APyFixedArray` or `APyFloatArray` sample, or specify the word
+format and shape without allocating a sample:
+
+```python
+def dot(x, h):
+    return x @ h
+
+
+vector = hls.ArrayFormat(hls.FixedFormat(4, 12), 32)
+kernel = hls.compile(dot, inputs={"x": vector, "h": vector})
+print(kernel.export_cpp("vitis"))
+```
+
+The C and C++ exporters keep the two 32-word memories as array ports.
+Use bounded indices such as `x[i, j]`, cast before storing into a narrower
+word, and use `x.copy()` for independent storage. Replay updates writable
+ports in place. Local arrays, elementwise operations, sums, vector and
+matrix products, and 1-D convolution lower to loops and memory operations.
+See the [memory guide](docs/arrays.rst) and [banked FIR example](examples/arrays.py)
+for Vitis memory interfaces, partitioning and output buffers.
 
 ## Floating-point scalars
 
@@ -198,7 +221,7 @@ def route(x, y, mode):
 
 `zip` stops at the shortest input. Combine these iterators with static
 ranges, capped runtime ranges and fixed tuples. Tuple results keep their
-structure in Python; `kernel.outputs` lists the scalar hardware outputs in
+structure in Python; `kernel.outputs` lists the hardware outputs in
 order. See [structured bindings and iterators](docs/numerics.rst) for
 supported patterns and output conventions.
 
@@ -331,7 +354,7 @@ widths and custom biases still raise `hls.CompileError`. Python replay
 continues to use APyTypes semantics.
 
 Unsupported syntax raises `hls.CompileError`. Unbounded loops, dynamic steps,
-arrays, saved contexts, stochastic rounding, general scheduling, MLIR
+dynamic array shapes, saved contexts, stochastic rounding, general scheduling, MLIR
 and direct RTL generation
 are outside this implementation. See the
 [design and implementation plan](APYTYPES_HLS.md) for the roadmap.

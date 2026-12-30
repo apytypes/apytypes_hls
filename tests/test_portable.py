@@ -7,7 +7,13 @@ from dataclasses import replace
 from itertools import product
 
 import pytest
-from apytypes import APyFixed, APyFixedCastContext, OverflowMode, QuantizationMode
+from apytypes import (
+    APyFixed,
+    APyFixedArray,
+    APyFixedCastContext,
+    OverflowMode,
+    QuantizationMode,
+)
 
 import apytypes_hls as hls
 
@@ -433,6 +439,7 @@ def _xls_testbench(kernel, cases):
 
 def _xls_vectors():
     yield filter_kernel(), [((40, 8, 8), 28)]
+    yield _xls_array_vectors()
     yield from _vectors()
 
     def signed_count(n):
@@ -457,6 +464,28 @@ def _xls_vectors():
             for x, y in product(_edges(fmt), repeat=2)
         ],
     )
+
+
+def _xls_array_vectors():
+    def update_words(x, n):
+        for i in range(len(x)):
+            if i == n:
+                break
+            x[i] = (x[i] + x[-1]).cast(2, 2)
+        return x, x.sum()
+
+    def pack(x):
+        return sum(word << (4 * i) for i, word in enumerate(x.to_bits()))
+
+    fmt = hls.ArrayFormat(F(2, 2), 4)
+    kernel = hls.compile(update_words, inputs={"x": fmt, "n": hls.IndexFormat(0, 4)})
+    cases = []
+    for n in range(5):
+        x = APyFixedArray([15, 2, 8, 5], 2, 2)
+        inputs = pack(x), n
+        words, total = update_words(x, n)
+        cases.append((inputs, (pack(words) << total.bits) | total.to_bits()))
+    return kernel, cases
 
 
 def test_rtl_generation_xls(tmp_path):
