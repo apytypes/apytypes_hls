@@ -5,9 +5,11 @@ keeping that function executable as a bit-accurate reference model. The compiler
 should tell the designer which operations it found, the word length at every
 intermediate result, and where quantization and overflow occur.
 
-**Status:** The [package](README.md) implements straight-line scalar compilation,
-replay and source export. The tracing context, scheduling API and MLIR dialect
-remain proposals. The listings below illustrate the design, not synthesis results.
+**Status:** The [package](README.md) compiles and replays scalar functions with
+branches and bounded loops and exports C, C++ and Google XLS IR. Arrays, MLIR
+and general scheduling remain proposals. See the
+[implementation and verification plan](#implementation-and-verification-plan)
+for current test coverage and remaining work.
 
 ## From a Python expression to a typed graph
 
@@ -738,42 +740,65 @@ floating-point addition and accumulator contexts.
 
 ## Implementation and verification plan
 
-1. **Scalar frontend:** Support fixed-point inputs, constants, assignments,
-   arithmetic, shifts and casts. Compare inferred formats and source locations
-   against operator traces, including unnamed intermediate expressions.
-2. **C++ emitter:** Start with Vitis. Compare raw output bits and formats with
-   APyTypes in C simulation. Exhaust small formats and test negative values,
-   rounding ties, overflow boundaries and mixed binary points.
-   For [Google XLS](https://google.github.io/xls/), bypass C++ and emit
-   exact-width XLS IR directly. The [XLS example](examples/xls.py) generates
-   a combinational Verilog project. Compare simulated output bits against
-   the same APyTypes vectors used for the integer C exporters.
-3. **Control flow:** Preserve conditionals, bounded loops, signed induction
-   variables and index arithmetic. Test both branches, descending ranges,
-   changing accumulator widths and trip counts not divisible by the unroll
-   factor. Check that `continue`, `break` and early returns respect nested
-   loop boundaries, partially unrolled groups and loop `else` clauses.
-   Distinguish runtime integer ports from static parameters. Verify capped
-   dynamic ranges and bounded `while` loops at zero and maximum trips.
-   Check simultaneous tuple assignment, nested unpacking and per-element
-   format joins. Verify first-match ordering and guards in `match`/`case`,
-   and compare `enumerate`, `zip` and `reversed` with Python on empty,
-   unequal and runtime-bounded inputs.
-   Infer trip counts from integer intervals and monotone counter updates.
-   Check additive feedback widths and initial iterations that change format
-   against Python. Inline source-visible helpers with isolated locals,
-   inherited cast policies and helper source locations; reject recursion.
-4. **Arrays:** Add indexing, updates, reductions, matrix multiplication and
-   convolution. Verify shape, aliasing, reduction order and accumulator policy.
-5. **MLIR:** Verify emitted modules, lower numerical operations and compare
-   against the same reference vectors. For floating point, test the two
-   cancellation examples above, nested mode restoration, custom biases,
-   signed zeros, subnormals, infinities and NaNs. Compare raw bits as well
-   as formats; numerical equality misses signed zero and fails for NaNs.
-   Check seeded stochastic sequences if supported.
-6. **Scheduling:** Check bit equivalence for every schedule, then compare
-   achieved II, latency, clock frequency, memory use, DSPs and logic. Run RTL
-   co-simulation against the Python reference before accepting a design.
+### Implemented and tested
+
+- **Scalar frontend.** The compiler builds typed IR from fixed-point,
+  floating-point, Boolean and integer inputs. It separates runtime ports
+  from static parameters and records source locations, intermediate formats,
+  rounding modes and overflow policies. The [frontend tests](tests/test_frontend.py)
+  compare unnamed intermediates with an operator trace. The
+  [floating-point tests](tests/test_float.py) compare replay formats and raw
+  bits with APyTypes, including mixed-precision cancellation, nested contexts,
+  custom biases, signed zeros, subnormals, infinities and NaNs.
+- **Control flow.** Tests cover short-circuit conditions, branch joins,
+  signed index arithmetic and descending ranges. [Runtime loop tests](tests/test_dynamic_loops.py)
+  exercise capped ranges and bounded `while` loops, including zero trips.
+  [Loop inference](tests/test_inference.py) covers bounds from integer intervals
+  and monotone counters, growing sums and first iterations that change format.
+  [Loop exit tests](tests/test_loop_exits.py) check `continue`, `break`, early
+  returns and loop `else` across nested loops and partial unrolls with a remainder.
+- **Python constructs.** [Structured syntax tests](tests/test_structured_syntax.py)
+  cover tuple unpacking and returns, per-element format joins, guarded
+  `match` cases and combinations of `enumerate`, `zip` and `reversed`.
+  [Helper inlining](tests/test_inlining.py) preserves local scope, cast
+  policies and source locations and rejects recursion.
+
+### Exporters and verification coverage
+
+| Target | Implemented | What the tests check |
+|---|---|---|
+| Vitis | `ap_fixed` and opt-in `ap_float` with flush-to-zero | Fixed-point C++ simulation; floating-point source checks and optional header compilation |
+| Algorithmic C / Catapult | `ac_fixed` and `ac_float` | Fixed-point C++ simulation and floating-point value comparisons, not packed-bit comparisons |
+| Bambu | `ac_fixed`, C99 and TrueFloat | Fixed-point C++ and C simulation; top-level RTL generation for fixed and floating point |
+| Dynamatic | `_BitInt`, C99 and native binary32/binary64 | Integer and floating-point C simulation and top-level RTL generation |
+| Google XLS | Exact-width IR and a combinational Verilog launcher | Icarus Verilog simulation against APyTypes using the [integer C vectors](tests/test_portable.py) plus signed and wide-product cases |
+
+The [C++ simulation workflow](.github/workflows/c-simulation.yml) checks
+raw fixed-point output bits for all 128 pairs of 4-bit and 3-bit
+inputs across 16 Algorithmic C and 14 Vitis cast policies. The
+[RTL workflow](.github/workflows/rtl.yml) checks output bits only for XLS.
+For Bambu and Dynamatic, it checks that the top-level RTL file is nonempty.
+
+### Remaining work
+
+- [ ] **Backend equivalence.** Add numerical simulation for Vitis `ap_float`
+  and RTL co-simulation for Bambu, Dynamatic, Vitis and Catapult. Reuse the
+  APyTypes vectors within the documented limits for
+  [Vitis](docs/vitis.rst) and [Algorithmic C and C](docs/portable.rst).
+- [ ] **Tracing.** Turn the example operator logger into a reusable tracing context.
+- [ ] **Stochastic rounding.** The compiler currently rejects stochastic modes.
+  To support them, model random state explicitly and compare seeded sequences
+  before and after unrolling.
+- [ ] **Arrays and reductions.** Add indexing, updates, reductions, matrix
+  multiplication and convolution. Check shapes, aliasing, operation order
+  and accumulator policies. Use the [dot-product cancellation example](#what-changes-inside-a-dot-product)
+  to distinguish wide accumulation from a final widening cast.
+- [ ] **MLIR.** Emit and verify modules, lower arithmetic and control flow,
+  and compare formats and raw bits against the same scalar and array vectors.
+- [ ] **Scheduling.** Build on the existing `hls.range` unroll and trip-count
+  controls with pipelining, memory directives and external schedules. Check
+  bit equivalence and run RTL co-simulation for each schedule before comparing
+  achieved initiation interval, latency, clock frequency, memory, DSPs and logic.
 
 ## Related projects
 
