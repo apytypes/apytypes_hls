@@ -2,7 +2,7 @@
 
 import ast
 from dataclasses import dataclass
-from itertools import product
+from itertools import product, zip_longest
 from math import prod
 
 import apytypes
@@ -50,6 +50,23 @@ ARRAY_CONSTRUCTORS = (
 
 def is_array(value):
     return isinstance(value, Value) and isinstance(value.format, ArrayFormat)
+
+
+def _broadcast_shape(a, b):
+    """Align trailing axes, treating absent dimensions as singleton axes."""
+    shape = []
+    for x, y in zip_longest(reversed(a), reversed(b), fillvalue=1):
+        if x != y and x != 1 and y != 1:
+            raise ValueError(f"cannot broadcast shapes {a} and {b}")
+        shape.append(max(x, y))
+    return tuple(reversed(shape))
+
+
+@dataclass(frozen=True)
+class _Span:
+    start: int | Value
+    step: int
+    count: int
 
 
 def check_directives(kernel):
@@ -207,6 +224,170 @@ class ArrayLowering:
             Store(memory, self.indices(node, memory, pos), value, self.location(node))
         )
 
+    def slice_span(self, node, key, size):
+        """Normalize a static slice or prove a bounded window has fixed length."""
+        start, stop, step = key.start, key.stop, key.step
+        if step is None:
+            step = 1
+        if type(step) is not int or step == 0:
+            raise self.error(node, "slice step must be a nonzero static integer")
+        if all(v is None or type(v) is int for v in (start, stop)):
+            indices = range(size)[key]
+            return _Span(indices.start, indices.step, len(indices))
+
+        # For i+a:i+b the endpoints must move together and never be clipped.
+        # Compare actual SSA operands, not source text or coincident bounds.
+        def offset(value):
+            shift = 0
+            for op in reversed(self.ops):
+                if isinstance(op, Operation) and op.result == value:
+                    if op.opcode in ("iadd", "isub"):
+                        base, delta = op.operands
+                        if delta.format.lower == delta.format.upper:
+                            shift += (
+                                delta.format.lower
+                                if op.opcode == "iadd"
+                                else -delta.format.lower
+                            )
+                            value = base
+                            continue
+                    break
+            return value, shift
+
+        limit = size if step > 0 else size - 1
+        if all(
+            isinstance(v, Value)
+            and isinstance(v.format, IndexFormat)
+            and 0 <= v.format.lower <= v.format.upper <= limit
+            for v in (start, stop)
+        ):
+            base, a = offset(start)
+            other, b = offset(stop)
+            if base == other:
+                return _Span(start, step, len(range(a, b, step)))
+        raise self.error(node, "slice must have a provably static length")
+
+    def selection(self, node, memory, key):
+        """Return the selected shape and a map from result to memory indices."""
+        shape = memory.format.shape
+        if len(key) > len(shape):
+            raise self.error(node, f"too many array indices for shape {shape}")
+        missing = (slice(None),) * (len(shape) - len(key))
+        if Ellipsis in key:
+            if key.count(Ellipsis) != 1:
+                raise self.error(node, "only one ellipsis is allowed")
+            i = key.index(Ellipsis)
+            key = key[:i] + missing + (slice(None),) + key[i + 1 :]
+        else:
+            key += missing
+        axes = tuple(
+            self.slice_span(node, k, n) if isinstance(k, slice) else k
+            for k, n in zip(key, shape)
+        )
+        extents = tuple(k.count for k in axes if isinstance(k, _Span))
+        if 0 in extents:
+            raise self.error(node, "empty slices cannot be represented as HLS memories")
+
+        def address(pos):
+            indices = iter(pos)
+            result = []
+            for axis in axes:
+                if not isinstance(axis, _Span):
+                    result.append(axis)
+                    continue
+                index = next(indices)
+                if axis.count == 1:
+                    index = axis.start
+                else:
+                    if axis.step != 1:
+                        index = self.index_binary(node, "imul", index, axis.step)
+                    if axis.start != 0:
+                        index = self.index_binary(node, "iadd", axis.start, index)
+                result.append(index)
+            return tuple(result)
+
+        return extents, address
+
+    def array_read(self, node, memory, key):
+        # Partial indexing and slices are copies, not views.
+        shape, address = self.selection(node, memory, key)
+        return self.array_map(
+            node, shape, lambda p: self.load(node, memory, address(p))
+        )
+
+    def broadcast_item(self, node, value, pos):
+        if not is_array(value):
+            return value
+        shape = value.format.shape
+        coords = tuple(0 if n == 1 else i for n, i in zip(shape, pos[-len(shape) :]))
+        return self.load(node, value, coords)
+
+    def check_broadcast(self, node, value, shape):
+        source = value.format.shape
+        if _broadcast_shape(source, shape) != shape:
+            raise self.error(node, f"cannot broadcast shape {source} to {shape}")
+
+    def broadcast_to(self, node, memory, shape):
+        shape = ArrayFormat(memory.word, shape).shape
+        self.check_broadcast(node, memory, shape)
+        return self.array_map(
+            node, shape, lambda p: self.broadcast_item(node, memory, p)
+        )
+
+    def reshape(self, node, memory, new_shape):
+        source = memory.format.shape
+        if type(new_shape) is int:
+            new_shape = (new_shape,)
+        if not isinstance(new_shape, tuple) or any(
+            type(n) is not int for n in new_shape
+        ):
+            raise self.error(node, "reshape requires static dimensions")
+        if new_shape.count(-1) == 1 and prod(new_shape) < 0:
+            inferred = prod(source) // -prod(new_shape)
+            new_shape = tuple(inferred if n == -1 else n for n in new_shape)
+        shape = ArrayFormat(memory.word, new_shape).shape
+        if prod(shape) != prod(source):
+            raise self.error(node, "reshape must preserve the number of elements")
+
+        def item(pos):
+            # Adding singleton axes for broadcasting needs no address arithmetic.
+            if tuple(n for n in shape if n != 1) == tuple(n for n in source if n != 1):
+                active = iter(i for i, n in zip(pos, shape) if n != 1)
+                coords = tuple(0 if n == 1 else next(active) for n in source)
+                return self.load(node, memory, coords)
+            flat = pos[0]
+            for n, index in zip(shape[1:], pos[1:]):
+                flat = self.index_binary(node, "imul", flat, n)
+                flat = self.index_binary(node, "iadd", flat, index)
+            tail = []
+            for n in reversed(source[1:]):
+                tail.append(self.index_binary(node, "imod", flat, n))
+                flat = self.index_binary(node, "ifloordiv", flat, n)
+            return self.load(node, memory, (flat, *reversed(tail)))
+
+        return self.array_map(node, shape, item)
+
+    def array_write(self, node, memory, key, value):
+        if not is_array(memory):
+            raise self.error(node, "expected an APyTypes array assignment target")
+        shape, address = self.selection(node, memory, key)
+        if not shape:
+            if is_array(value):
+                self.check_broadcast(node, value, (1,))
+                value = self.load(node, value, (0,))
+            return self.store(node, memory, address(()), value)
+        if is_array(value):
+            self.check_broadcast(node, value, shape)
+            if value == memory:
+                # The RHS may be another name for the destination (x[::-1] = x).
+                value = self.array_read(node, memory, ())
+
+        def write(pos, _):
+            item = self.broadcast_item(node, value, pos)
+            self.store(node, memory, address(pos), item)
+
+        self.array_loop(node, shape, write)
+
     def array_loop(self, node, shape, body, initial=None):
         """Nest counted loops, optionally threading one ordered accumulator."""
 
@@ -265,15 +446,13 @@ class ArrayLowering:
             node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.LShift, ast.RShift)
         ):
             raise self.error(node, "unsupported array operator")
-        arrays = [v for v in (left, right) if is_array(v)]
-        shape = arrays[0].format.shape
-        if any(v.format.shape != shape for v in arrays):
-            raise self.error(node, "elementwise array shapes must match")
+        shape = _broadcast_shape(
+            left.format.shape if is_array(left) else (),
+            right.format.shape if is_array(right) else (),
+        )
 
         def item(pos):
-            a, b = (
-                self.load(node, v, pos) if is_array(v) else v for v in (left, right)
-            )
+            a, b = (self.broadcast_item(node, v, pos) for v in (left, right))
             return self.binary(node, a, b)
 
         return self.array_map(node, shape, item)

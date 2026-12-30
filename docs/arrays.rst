@@ -87,16 +87,51 @@ Writing a buffer
   not already returned are appended after explicit results in parameter order.
   This is not a RAM interface.
 
+Slices and broadcasting
+-----------------------
+
+A slice reads a copy. For example, ``x[1:] = x[:-1]`` shifts the original
+words by one position, even though the source and destination overlap.
+Use ``x[:, j]`` to select a column and ``x[:, j:j+1]`` to keep its second
+dimension. Reverse strides, omitted bounds and one ellipsis are supported.
+
+.. literalinclude:: ../examples/arrays.py
+   :language: python
+   :pyobject: correct_offsets
+
+.. doctest::
+
+   >>> from arrays import correct_offsets
+   >>> samples = APyFixedArray.from_float([[1, 2], [3, 4], [5, 6]], 4, 4)
+   >>> offsets = APyFixedArray.from_float([0.25, 0.5], 4, 4)
+   >>> k = hls.compile(correct_offsets, inputs={"samples": samples, "offsets": offsets})
+   >>> result = k.evaluate(samples=samples, offsets=offsets)
+   >>> result.shape
+   (2, 2)
+   >>> [float(result[i, j]) for i in range(2) for j in range(2)]
+   [0.75, 1.5, 4.75, 5.5]
+
+Elementwise arithmetic and slice assignment align dimensions from the
+right. Each pair must match or have a dimension of size one. Here the
+compiler reads the same two offsets for each selected row, without building
+a matrix of offsets. For one value per row, use ``offsets.reshape((-1, 1))``.
+Use ``offsets.broadcast_to((2, 2))`` to make an explicit array copy.
+Assignments can also fill a slice with an APyTypes scalar. The source must
+match the destination word format, and cannot expand the destination.
+
+Shapes must remain static and nonempty. The step must be a nonzero constant.
+For a sliding window such as ``x[i:i+4]``, use bounds that keep both endpoints
+nonnegative and prevent clipping. Variable-length slices such as ``x[:i]``
+with a runtime stop are not supported.
+
 Arithmetic and reductions
 -------------------------
 
-Equal-shaped arrays and scalar operands support elementwise arithmetic
-and casts. Use ``x.sum()`` or a static nonnegative reduction axis, ``@`` for
+Use ``x.sum()`` or a static nonnegative reduction axis, ``@`` for
 vector and matrix products, and ``x.convolve(h)`` for one-dimensional
 ``full``, ``same`` or ``valid`` convolution. These operations lower to counted
-loops with explicit loads, stores and scalar arithmetic. Slices, broadcasting
-between different shapes and runtime selection of memory references are
-not supported.
+loops with explicit loads, stores and scalar arithmetic. Runtime selection
+of memory references is not supported.
 
 The default fixed-point sum adds enough integer bits for the number of
 terms. For products and convolution, an inline

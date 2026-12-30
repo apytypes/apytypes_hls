@@ -472,6 +472,8 @@ def _xls_array_vectors():
             if i == n:
                 break
             x[i] = (x[i] + x[-1]).cast(2, 2)
+        x[::2] = (x[::2] + x[-1:]).cast(2, 2)
+        x[::-1] = x
         return x, x.sum()
 
     def pack(x):

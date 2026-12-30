@@ -769,9 +769,11 @@ floating-point addition and accumulator contexts.
   policies and source locations and rejects recursion.
 
 - **Arrays and reductions.** [Array tests](tests/test_arrays.py) cover typed
-  loads and stores, aliasing, local buffers, sums, matrix products, convolution,
-  accumulator contexts and the floating-point cancellation example. The
-  [XLS vectors](tests/test_portable.py) include a conditional memory update.
+  loads and stores, aliasing, local buffers, fixed-length slices, sliding
+  windows, broadcasting, sums, matrix products, convolution, accumulator
+  contexts and the floating-point cancellation example. The
+  [XLS vectors](tests/test_portable.py) include conditional memory updates,
+  a broadcast add and an overlapping reversed write.
 
 ### Exporters and verification coverage
 
@@ -799,8 +801,8 @@ For Bambu and Dynamatic, it checks that the top-level RTL file is nonempty.
 - [ ] **Stochastic rounding.** The compiler currently rejects stochastic modes.
   To support them, model random state explicitly and compare seeded sequences
   before and after unrolling.
-- [ ] **Array extensions.** Support slices, broadcasting and floating-point
-  accumulator formats that cannot represent the inputs exactly.
+- [ ] **Array extensions.** Support floating-point accumulator formats that
+  cannot represent the inputs exactly.
 - [ ] **MLIR.** Emit and verify modules, lower arithmetic and control flow,
   and compare formats and raw bits against the same scalar and array vectors.
 - [ ] **Scheduling.** Build on the existing `hls.range` unroll and trip-count

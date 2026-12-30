@@ -82,6 +82,12 @@ def scale(x, y):
         y[i] = (t + t).cast(4, 4)
 
 
+def strided(x, y):
+    y[::-2] = (x[::2] + x[1:2]).cast(4, 4)
+    y[1::2] = x[:1]
+    y[::-1] = y
+
+
 def test_output_buffer():
     x = fixed([1, -3, 5, -0.5])
     y = fixed([0] * 4)
@@ -194,6 +200,9 @@ def test_cpp_memory(tmp_path, target, variable):
     k = hls.compile(fir, inputs={"x": a, "h": b})
     code = k.export_cpp(target)
     code += hls.compile(scale, inputs={"x": a, "y": b}).export_cpp(target)
+    code += hls.compile(strided, inputs={"x": a, "y": b}).export_cpp(target)
+    expected = b.copy()
+    strided(a, expected)
     code += f"""
 int main() {{
     {"ac_fixed" if target == "ac_fixed" else "ap_fixed"}<8,4> a[5] = {{-1,2,0.25,1,-3}};
@@ -201,6 +210,9 @@ int main() {{
     if (fir(a,b).to_double() != {float(fir(a, b))}) return 1;
     scale(a,b);
     for (int i=0; i<5; ++i) if (b[i].to_double() != 2*a[i].to_double()) return 2;
+    strided(a,b);
+    double expected[5] = {{{", ".join(str(float(t)) for t in expected)}}};
+    for (int i=0; i<5; ++i) if (b[i].to_double() != expected[i]) return 3;
     return 0;
 }}
 """
@@ -234,6 +246,142 @@ def test_array_expressions(array):
     for v, ref in zip(k.evaluate(x=x, y=y), run(x, y)):
         assert v.is_identical(ref)
     assert " vout0[2][2]" in k.export_cpp("catapult")
+
+
+@pytest.mark.parametrize("array", [fixed, floating])
+def test_slices(array):
+    def select(x, i):
+        reverse = slice(None, None, -1)
+        return x[i, ::-2], x[..., -12:20:2], x[reverse, 1:2], x[:, i], x[...]
+
+    x = array([[1, 2, 3, 4], [-1, -2, -3, -4]])
+    k = hls.compile(select, inputs={"x": x, "i": hls.IndexFormat(-2, 1)})
+    for i in range(-2, 2):
+        for actual, expected in zip(k.evaluate(x=x, i=i), select(x, i)):
+            assert actual.is_identical(expected)
+            assert actual is not x
+
+
+@pytest.mark.parametrize("array", [fixed, floating])
+def test_broadcast(array):
+    def outer(x, y):
+        z = x.broadcast_to(shape=(2, 2, 3))
+        columns = x.reshape((-1, 1)) + x
+        return x + y, y - x, x * y, y / x, z, z + y, columns, z.reshape((3, -1))
+
+    x = array([1, 2, 4])
+    y = array([[3], [-2]])
+    k = hls.compile(outer, inputs={"x": x, "y": y})
+    for actual, expected in zip(k.evaluate(x=x, y=y), outer(x, y)):
+        assert actual.is_identical(expected)
+
+
+@pytest.mark.parametrize("array", [fixed, floating])
+def test_slice_assignment(array):
+    def update(x, y):
+        original = x[:]
+        x[:, 1:] = x[:, :-1]
+        alias = x
+        x[::-1] = alias
+        x[0] = y
+        x[1:, ::2] = y[:1]
+        x[..., -1] = original[0, 0]
+        return original, x
+
+    x = array([[1, 2, 3, 4], [-1, -2, -3, -4], [0, 1, 2, 3]])
+    y = array([0, -1, 1, 2])
+    k = hls.compile(update, inputs={"x": x, "y": y})
+    expected = update(x.copy(), y)
+    original, updated = k.evaluate(x=x, y=y)
+    assert original.is_identical(expected[0])
+    assert updated is x and x.is_identical(expected[1])
+
+
+def test_augmented_slice():
+    def add(x, y):
+        x[:, ::2] += y
+
+    x, y = floating([[1, 2, 3], [4, 5, 6]]), floating([0.25, -0.5])
+    k = hls.compile(add, inputs={"x": x, "y": y})
+    expected = x.copy()
+    add(expected, y)
+    k.evaluate(x=x, y=y)
+    assert x.is_identical(expected)
+
+
+def test_sliding_window():
+    def window(x, i):
+        x[i : i + 3] = x[i : i + 3][::-1]
+        return x[i + 1 : i + 4 : 2]
+
+    x = fixed([-1, 0, 2, 3, 4, 5])
+    k = hls.compile(window, inputs={"x": x, "i": hls.IndexFormat(0, 2)})
+    for i in range(3):
+        actual, expected = x.copy(), x.copy()
+        assert k.evaluate(x=actual, i=i).is_identical(window(expected, i))
+        assert actual.is_identical(expected)
+
+
+def test_window_loop():
+    def run(x, y):
+        for i in hls.range(len(y), unroll=2):
+            y[i] = x[i : i + 3].sum().cast(4, 4)
+
+    x, y = fixed([1, 2, -3, 4, -5, 6]), fixed([0] * 4)
+    k = hls.compile(run, inputs={"x": x, "y": y})
+    expected = y.copy()
+    run(x, expected)
+    k.evaluate(x=x, y=y)
+    assert y.is_identical(expected)
+
+
+def test_broadcast_is_not_unrolled():
+    def expand(x, y):
+        return x + y
+
+    word = hls.FixedFormat(4, 4)
+    x, y = hls.ArrayFormat(word, (256, 1)), hls.ArrayFormat(word, 512)
+    k = hls.compile(expand, inputs={"x": x, "y": y})
+    assert k.outputs[0].format.shape == (256, 512)
+    counts = k.operation_counts()
+    assert counts["load"] == counts["for"] == 2
+    assert counts["store"] == counts["alloc"] == 1
+
+
+def test_slice_errors():
+    def bad_step(x, i):
+        return x[::0]
+
+    def variable(x, i):
+        return x[:i]
+
+    def clipped(x, i):
+        return x[i : i + 3]
+
+    def empty(x, i):
+        return x[1:1]
+
+    def incompatible(x, i):
+        return x + x[:2]
+
+    def bad_target(x, i):
+        x[::2] = x
+
+    def shrink(x, i):
+        return x.broadcast_to((1,))
+
+    for fn, message in [
+        (bad_step, "step"),
+        (variable, "static"),
+        (clipped, "static"),
+        (empty, "empty"),
+        (incompatible, "broadcast"),
+        (bad_target, "broadcast"),
+        (shrink, "broadcast"),
+    ]:
+        with pytest.raises(hls.CompileError, match=message) as exc:
+            hls.compile(fn, inputs={"x": fixed([1, 2, 3]), "i": hls.IndexFormat(0, 2)})
+        assert exc.value.location
 
 
 def test_accumulators():
@@ -381,6 +529,9 @@ def test_c_memory(tmp_path, target, cc):
     k = hls.compile(fir, inputs={"x": a, "h": b})
     code = k.export_c(target)
     code += hls.compile(scale, inputs={"x": a, "y": b}).export_c(target)
+    code += hls.compile(strided, inputs={"x": a, "y": b}).export_c(target)
+    expected = b.copy()
+    strided(a, expected)
     word = "uint32_t" if target == "bambu" else "unsigned _BitInt(8)"
     code += f"""
 int main(void) {{
@@ -390,6 +541,9 @@ int main(void) {{
     scale(a,b);
     uint32_t ref[5] = {{{", ".join(map(str, (a + a).cast(4, 4).to_bits()))}}};
     for (int i=0; i<5; ++i) if (b[i] != ref[i]) return 2;
+    strided(a,b);
+    uint32_t sliced[5] = {{{", ".join(map(str, expected.to_bits()))}}};
+    for (int i=0; i<5; ++i) if (b[i] != sliced[i]) return 3;
     return 0;
 }}
 """

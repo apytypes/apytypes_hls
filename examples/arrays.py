@@ -1,4 +1,4 @@
-"""A banked FIR and an explicit output memory."""
+"""A banked FIR, an output memory and a per-channel offset correction."""
 
 from apytypes import APyFixed, APyFixedArray
 
@@ -17,6 +17,11 @@ def fir(x, h):
 def difference(x, y):
     for i in range(1, len(x)):
         y[i - 1] = (x[i] - x[i - 1]).cast(x.int_bits, x.frac_bits)
+
+
+def correct_offsets(samples, offsets):
+    # Keep every other row, then subtract one offset per channel.
+    return samples[::2, :] - offsets
 
 
 if __name__ == "__main__":

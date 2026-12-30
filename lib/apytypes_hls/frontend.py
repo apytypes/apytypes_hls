@@ -206,6 +206,7 @@ _SYMBOLS = (
     APyFixedAccumulatorContext,
     APyFloatAccumulatorContext,
     len,
+    slice,
     range,
     hls_range,
     enumerate,
@@ -1258,7 +1259,9 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                 return fixed_range(values)
             if is_array(values):
                 n = values.format.shape[0]
-                return _Series(n, n, 1, lambda pos: self.load(node, values, (pos,)))
+                return _Series(
+                    n, n, 1, lambda pos: self.array_read(node, values, (pos,))
+                )
             if not isinstance(values, tuple):
                 raise self.error(node, "expected a bounded range or tuple")
             # Heterogeneous elements cannot share a dynamic hardware type.
@@ -1876,7 +1879,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
     def bind(self, target, value):
         if isinstance(target, ast.Subscript):
             memory, pos = self.subscript(target)
-            self.store(target, memory, pos, value)
+            self.array_write(target, memory, pos, value)
             return
         if isinstance(target, ast.Name):
             self.env[target.id] = value
@@ -1885,7 +1888,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             raise self.error(target, "expected a local name or unpacking target")
         if is_array(value):
             value = tuple(
-                self.load(target, value, (i,)) for i in range(value.format.shape[0])
+                self.array_read(target, value, (i,))
+                for i in range(value.format.shape[0])
             )
         if not isinstance(value, (tuple, range)):
             raise self.error(target, "cannot unpack a scalar")
@@ -1910,25 +1914,26 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
 
     visit_List = visit_Tuple
 
+    def visit_Slice(self, node):
+        return slice(
+            *(
+                self.visit(v) if v is not None else None
+                for v in (node.lower, node.upper, node.step)
+            )
+        )
+
     def subscript(self, node):
         value = self.visit(node.value)
-        if isinstance(node.slice, ast.Slice):
-            raise self.error(node, "array slices are not supported")
         index = self.visit(node.slice)
         return value, index if isinstance(index, tuple) else (index,)
 
     def visit_Subscript(self, node):
         value, pos = self.subscript(node)
         if is_array(value):
-            if len(pos) < len(value.format.shape):
-                # APyTypes partial indexing makes a copy, not a mutable view.
-                return self.array_map(
-                    node,
-                    value.format.shape[len(pos) :],
-                    lambda tail: self.load(node, value, pos + tail),
-                )
-            return self.load(node, value, pos)
+            return self.array_read(node, value, pos)
         index = pos[0] if len(pos) == 1 else pos
+        if isinstance(value, (tuple, range)) and isinstance(index, slice):
+            return value[index]
         if not isinstance(value, (tuple, range)) or type(index) is not int:
             raise self.error(node, "expected a tuple and a static integer index")
         if not -len(value) <= index < len(value):
@@ -1940,8 +1945,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             memory, pos = self.subscript(node.target)
             if not is_array(memory):
                 raise self.error(node, "expected an array assignment target")
-            old = self.load(node.target, memory, pos)
-            self.store(
+            old = self.array_read(node.target, memory, pos)
+            self.array_write(
                 node, memory, pos, self.binary(node, old, self.visit(node.value))
             )
             return
@@ -2087,7 +2092,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             return self.env[node.id]
         if node.id in self.constants:
             value = self.constants[node.id]
-            if type(value) is range:
+            if type(value) in (range, slice) or value is Ellipsis:
                 return value
             if isinstance(value, ARRAY_TYPES):
                 self.env[node.id] = self.array_literal(node, value, readonly=True)
@@ -2118,7 +2123,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
         raise self.error(node, f"unresolved or unsupported name: {node.id}")
 
     def visit_Constant(self, node):
-        if type(node.value) not in (bool, int, float, type(None)):
+        if type(node.value) not in (bool, int, float, type(None), type(Ellipsis)):
             raise self.error(node, "unsupported constant")
         return node.value
 
@@ -2451,6 +2456,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             "sum",
             "copy",
             "convolve",
+            "broadcast_to",
+            "reshape",
         )
         callee = self.visit(node.func.value if cast or method else node.func)
         if method and callee is apytypes and node.func.attr == "convolve":
@@ -2477,6 +2484,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
 
         args = [argument(a) for a in node.args]
         kwargs = {kw.arg: argument(kw.value) for kw in node.keywords}
+        if callee is slice:
+            return slice(*args, **kwargs)
         if callee is len:
             if len(args) != 1 or kwargs:
                 raise self.error(node, "expected len(array)")
@@ -2494,6 +2503,10 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                 raise self.error(node, "expected an APyTypes array")
             if node.func.attr == "sum":
                 return self.array_sum(node, callee, *args, **kwargs)
+            if node.func.attr == "broadcast_to":
+                return self.broadcast_to(node, callee, *args, **kwargs)
+            if node.func.attr == "reshape":
+                return self.reshape(node, callee, *args, **kwargs)
             if node.func.attr == "convolve":
                 return self.convolve(node, callee, *args, **kwargs)
             if args or kwargs:

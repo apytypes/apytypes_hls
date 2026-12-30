@@ -80,8 +80,10 @@ print(kernel.export_cpp("vitis"))
 The C and C++ exporters keep the two 32-word memories as array ports.
 Use bounded indices such as `x[i, j]`, cast before storing into a narrower
 word, and use `x.copy()` for independent storage. Replay updates writable
-ports in place. Local arrays, elementwise operations, sums, vector and
-matrix products, and 1-D convolution lower to loops and memory operations.
+ports in place. Fixed-length slices, broadcast arithmetic and assignments,
+sums, vector and matrix products, and 1-D convolution lower to loops and
+memory operations. For example, `x[::2, :] - bias` subtracts a vector of
+per-column offsets from every other row.
 See the [memory guide](docs/arrays.rst) and [banked FIR example](examples/arrays.py)
 for Vitis memory interfaces, partitioning and output buffers.
 
