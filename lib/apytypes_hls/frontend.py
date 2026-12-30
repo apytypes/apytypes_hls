@@ -7,7 +7,9 @@ import inspect
 import operator
 import sys
 import textwrap
+import types
 from collections.abc import Callable, Mapping
+from copy import copy
 from dataclasses import dataclass
 
 import apytypes
@@ -87,6 +89,51 @@ _STATIC = {
 
 def _index(value):
     return isinstance(value, Value) and isinstance(value.format, IndexFormat)
+
+
+def _interval(value):
+    if _index(value):
+        return value.format
+    if type(value) is int:
+        return IndexFormat(value, value)
+    return None
+
+
+def _trip_count(start, stop, step, inclusive=False):
+    """Largest distance between any two endpoints, rounded up to a stride."""
+    distance = stop.upper - start.lower if step > 0 else start.upper - stop.lower
+    return max(0, (distance + inclusive + abs(step) - 1) // abs(step))
+
+
+def _stores(nodes):
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            yield node.id
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            yield node.name
+
+
+def _update(stmt):
+    """Recognize a single additive assignment, without assuming it must run."""
+    if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+        return stmt.target.id, stmt.op, stmt.value
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and isinstance(stmt.value, ast.BinOp)
+    ):
+        name = stmt.targets[0].id
+        expr = stmt.value
+        if isinstance(expr.left, ast.Name) and expr.left.id == name:
+            return name, expr.op, expr.right
+        if (
+            isinstance(expr.op, ast.Add)
+            and isinstance(expr.right, ast.Name)
+            and expr.right.id == name
+        ):
+            return name, expr.op, expr.left
+    return None
 
 
 def _index_bounds(code, a, b):
@@ -191,6 +238,27 @@ class _FloatContext:
         APyFloatQuantizationContext(self.quantization, self.seed)
 
 
+def _function_source(func):
+    if not inspect.isfunction(func):
+        raise CompileError("expected a Python function")
+    try:
+        lines, first = inspect.getsourcelines(func)
+    except (OSError, TypeError) as exc:
+        raise CompileError(
+            "function source is unavailable; define it in a Python file"
+        ) from exc
+    source = textwrap.dedent("".join(lines))
+    tree = ast.parse(source)
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        raise CompileError("expected a synchronous function definition")
+    definition = tree.body[0]
+    if definition.name != func.__name__:
+        raise CompileError("function name does not match source")
+    if definition.args.vararg or definition.args.kwarg:
+        raise CompileError("variadic arguments are not supported")
+    return definition, first, lines, source
+
+
 def compile(
     func: Callable,
     *,
@@ -240,24 +308,8 @@ def compile(
     :class:`~apytypes.APyFloatQuantizationContext` blocks override entry
     settings. Explicit cast arguments take precedence over both.
     """
-    if not inspect.isfunction(func):
-        raise CompileError("expected a Python function")
-    try:
-        lines, first = inspect.getsourcelines(func)
-    except (OSError, TypeError) as exc:
-        raise CompileError(
-            "function source is unavailable; define it in a Python file"
-        ) from exc
-    source = textwrap.dedent("".join(lines))
-    tree = ast.parse(source)
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
-        raise CompileError("expected a synchronous function definition")
-    definition = tree.body[0]
-    if definition.name != func.__name__:
-        raise CompileError("function name does not match source")
+    definition, first, lines, source = _function_source(func)
     args = definition.args
-    if args.vararg or args.kwarg:
-        raise CompileError("variadic arguments are not supported")
     names = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
     static = {} if static is None else dict(static)
     if set(static).intersection(inputs):
@@ -302,6 +354,7 @@ def compile(
         float_quantization,
     )
     frontend.env.update(static)
+    frontend.implicit_ints = {v for v in params if inputs[v.name] is int}
     flow = frontend.block(definition.body)
 
     def output(value):
@@ -363,6 +416,22 @@ def _has_exit(stmt):
     return False
 
 
+class _ChangingFeedback(Exception):
+    """A speculative group needs a different input format on the next pass."""
+
+
+@dataclass(eq=False)
+class _LocalHelper:
+    definition: ast.FunctionDef
+    signature: inspect.Signature
+    owner: _Frontend
+    code: types.CodeType
+
+    @property
+    def __name__(self):
+        return self.definition.name
+
+
 @dataclass(frozen=True)
 class _Series:
     """A bounded iterable, addressed by logical position rather than Python iteration."""
@@ -412,6 +481,12 @@ class _Frontend(ast.NodeVisitor):
         self.env = {v.name: v for v in params}
         self.ops: list[Instruction] = []
         self.next_id = 0
+        self.call_stack = (func,)
+        self.code = func.__code__
+        self.module_globals = func.__globals__
+        self.builtins = func.__builtins__
+        self.sources = {}
+        self.implicit_ints = set()
 
     def location(self, node):
         original = self.lines[node.lineno - 1]
@@ -689,6 +764,20 @@ class _Frontend(ast.NodeVisitor):
             return FloatFormat(exp_bits, max(a.man_bits, b.man_bits), bias)
         raise self.error(node, "cannot merge APyFixed and APyFloat branches")
 
+    def feedback_cast(self, node, ops, value, fmt):
+        result = self.fresh(fmt)
+        ops.append(
+            Operation(
+                "cast",
+                (value,),
+                result,
+                self.location(node),
+                quantization=QuantizationMode.TRN,
+                overflow=OverflowMode.WRAP,
+            )
+        )
+        return result
+
     def merge(self, node, test, yes, no, pairs):
         """Insert exact conversions at region exits, after branch arithmetic."""
         loc = self.location(node)
@@ -721,18 +810,11 @@ class _Frontend(ast.NodeVisitor):
         def widen(ops, value, fmt):
             if value.format == fmt:
                 return value
+            if isinstance(fmt, FixedFormat):
+                return self.feedback_cast(node, ops, value, fmt)
             result = self.fresh(fmt)
             if isinstance(fmt, IndexFormat):
                 op = Operation("icast", (value,), result, loc)
-            elif isinstance(fmt, FixedFormat):
-                op = Operation(
-                    "cast",
-                    (value,),
-                    result,
-                    loc,
-                    quantization=QuantizationMode.TRN,
-                    overflow=OverflowMode.WRAP,
-                )
             else:
                 op = Operation(
                     "fcast",
@@ -1042,15 +1124,20 @@ class _Frontend(ast.NodeVisitor):
             raise self.error(
                 node, "range bounds must be static integers or bounded integer operands"
             )
-        if maximum is None:
-            raise self.error(
-                node,
-                "dynamic range requires hls.range(..., max_tripcount=...) with a static bound",
-            )
         start, stop = (0, args[0]) if len(args) == 1 else args[:2]
         step = args[2] if len(args) == 3 else 1
         if type(step) is not int or not step:
             raise self.error(node, "range step must be a nonzero static integer")
+        if maximum is None:
+            if start == stop:
+                maximum = 0
+            elif start in self.implicit_ints or stop in self.implicit_ints:
+                raise self.error(
+                    node,
+                    "specify IndexFormat bounds or hls.range(..., max_tripcount=...)",
+                )
+            else:
+                maximum = _trip_count(_interval(start), _interval(stop), step)
         # Use the same directive validation as reference execution.
         hls_range(0, unroll=factor, max_tripcount=maximum)
         return range(0, maximum * step, step), factor, _DynamicRange(start, stop, step)
@@ -1205,22 +1292,13 @@ class _Frontend(ast.NodeVisitor):
             )
         raise self.error(node, "expected a bounded range, enumerate, zip or reversed")
 
-    def bounded_loop(self, node, indices, factor, bounds):
+    def bounded_loop(self, node, indices, factor, bounds, *, promised=False):
         limit = len(indices)
         series = isinstance(bounds, _Series)
         target = node.target.id if isinstance(node, ast.For) and not series else None
         dynamic = bounds is not None or target is None
         nodes = [n for stmt in node.body for n in ast.walk(stmt)]
-        names = {
-            n.id
-            for n in nodes
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-        }
-        names.update(
-            n.name
-            for n in nodes
-            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name
-        )
+        names = set(_stores(nodes))
         # A break exposes the actual exit index, even if the body never
         # otherwise reads it.
         if series:
@@ -1233,40 +1311,63 @@ class _Frontend(ast.NodeVisitor):
                 or any(
                     isinstance(n, ast.Break)
                     or (isinstance(n, ast.Name) and n.id == target)
+                    or (
+                        isinstance(n, ast.Call)
+                        and isinstance(self.helper(n.func), _LocalHelper)
+                    )
                     for n in nodes
                 )
             )
         )
         groups, remainder = divmod(len(indices), factor)
         flow = _Flow()
-        if groups > 1 and target not in names and not (series and bounds.specialize):
+
+        def repeat_remaining():
+            result = self.repeat(node, names, groups, factor, indices, indexed, bounds)
+            if not dynamic and (result.stop == result.returned or not indexed):
+                self.env[target] = indices[-1]
+            return result
+
+        # A cast, assignment or branch can stabilize the feedback only after
+        # its first use. Peel real groups rather than widening operands before
+        # that first operation (which could change rounding). A chain of
+        # carried locals can take one group per local to settle.
+        attempts = len(names.intersection(self.env)) + 1
+        while groups > 1 and target not in names and not (series and bounds.specialize):
             checkpoint = self.next_id
             try:
-                repeated = self.repeat(
-                    node, names, groups, factor, indices, indexed, bounds
-                )
+                flow = self.guard(node, flow, repeat_remaining)
+            except _ChangingFeedback:
+                self.next_id = checkpoint
+                attempts -= 1
+                if not attempts or groups == 2:
+                    break
+                for i in indices[:factor]:
+                    flow = self.guard(
+                        node, flow, lambda: self.iteration(node, i, bounds)
+                    )
+                indices = indices[factor:]
+                groups -= 1
+                if flow.skip is True:
+                    break
+                continue
             except CompileError:
                 # With a symbolic index we visit both arms, even when e.g.
                 # the first iteration initializes a local used on later ones.
                 # Retry concrete iterations before reporting a source error.
                 if not indexed and not dynamic:
                     raise
-                repeated = None
-            if repeated is not None:
-                flow = repeated
-                if not dynamic and (flow.stop == flow.returned or not indexed):
-                    self.env[target] = indices[-1]
-                indices = indices[len(indices) - remainder :]
-            else:
-                # Discard names allocated by the speculative group.
                 self.next_id = checkpoint
+                break
+            indices = indices[len(indices) - remainder :]
+            break
         # Static-only uses (such as format expressions) and changing widths
         # need a distinct specialization per iteration. Also emit any tail.
         for i in indices:
             if flow.skip is True:
                 break
             flow = self.guard(node, flow, lambda: self.iteration(node, i, bounds))
-        if isinstance(node, ast.While) and flow.skip is not True:
+        if promised and flow.skip is not True:
             # Python tests once more after the last permitted iteration.
             # Replay checks the promise without synthesizing another body.
             def final_test():
@@ -1338,24 +1439,22 @@ class _Frontend(ast.NodeVisitor):
             node, test, self.capture(self.env, run), ([], self.env, exhausted)
         )
 
-    def counter_formats(self, node, names, bounds, indices):
-        """Bound simple integer feedback without assuming wrapping arithmetic.
+    def feedback_formats(self, node, names, bounds, indices):
+        """Bound additive feedback without assuming wrapping arithmetic.
 
         For one additive update per iteration, the initial interval plus
         at most N increments covers every value, including skipped updates.
         Other recurrences keep the ordinary specialization path.
         """
         nodes = [n for stmt in node.body for n in ast.walk(stmt)]
-        stores = [
-            n.id
+        # A local closure can observe accumulator widths without an explicit
+        # read in the loop. Never move a fixed-point cast across such a call.
+        local_calls = {
+            n
             for n in nodes
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-        ]
-        stores.extend(
-            n.name
-            for n in nodes
-            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name
-        )
+            if isinstance(n, ast.Call) and isinstance(self.helper(n.func), _LocalHelper)
+        }
+        stores = list(_stores(nodes))
         nested = {
             n
             for loop in nodes
@@ -1364,10 +1463,13 @@ class _Frontend(ast.NodeVisitor):
         }
         env = self.env.copy()
         formats = {}
+        if bounds is None and isinstance(node, ast.For):
+            low, high = sorted((indices[0], indices[-1]))
+            env[node.target.id] = Value(node.target.id, IndexFormat(low, high))
         if isinstance(bounds, _Series):
             # Infer increments from the whole position interval, not just
             # the first element. The speculative values never enter the IR.
-            position = Value("position", IndexFormat(0, len(indices) - 1))
+            position = Value("position", IndexFormat(indices[0], indices[-1]))
             checkpoint = self.next_id
             try:
                 _, env, _ = self.capture(
@@ -1395,26 +1497,46 @@ class _Frontend(ast.NodeVisitor):
         for stmt in nodes:
             if stmt in nested:
                 continue
-            if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-                name, op, rhs = stmt.target.id, stmt.op, stmt.value
-            elif (
-                isinstance(stmt, ast.Assign)
-                and len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
-                and isinstance(stmt.value, ast.BinOp)
-                and isinstance(stmt.value.left, ast.Name)
-                and stmt.value.left.id == stmt.targets[0].id
-            ):
-                name, op, rhs = stmt.targets[0].id, stmt.value.op, stmt.value.right
-            else:
+            update = _update(stmt)
+            if update is None:
                 continue
+            name, op, rhs = update
             init = self.env.get(name)
-            if not (_index(init) or type(init) is int) or stores.count(name) != 1:
+            fixed = isinstance(init, Value) and isinstance(init.format, FixedFormat)
+            if (not fixed and _interval(init) is None) or stores.count(name) != 1:
                 continue
-            if not isinstance(op, (ast.Add, ast.Sub)) or any(
-                isinstance(n, ast.Name) and n.id in names for n in ast.walk(rhs)
+            if not isinstance(op, (ast.Add, ast.Sub)):
+                continue
+            self_add = fixed and isinstance(rhs, ast.Name) and rhs.id == name
+            if not self_add and any(
+                (isinstance(n, ast.Name) and n.id in names) or n in local_calls
+                for n in ast.walk(rhs)
             ):
                 continue
+            if fixed:
+                # Only widen a pure accumulator. Other reads could observe
+                # a changed binary point, cast width or conversion of a literal.
+                if (
+                    local_calls
+                    or stmt not in node.body
+                    or any(_has_exit(s) for s in node.body[: node.body.index(stmt)])
+                ):
+                    continue
+                uses = [n for n in nodes if isinstance(n, ast.Name) and n.id == name]
+                if (
+                    len(uses)
+                    != (1 if isinstance(stmt, ast.AugAssign) else 2) + self_add
+                ):
+                    continue
+                if isinstance(node, ast.While) and any(
+                    (isinstance(n, ast.Name) and n.id == name)
+                    or (
+                        isinstance(n, ast.Call)
+                        and isinstance(self.helper(n.func), _LocalHelper)
+                    )
+                    for n in ast.walk(node.test)
+                ):
+                    continue
             checkpoint = self.next_id
             try:
                 _, _, change = self.capture(env, lambda: self.visit(rhs))
@@ -1422,10 +1544,37 @@ class _Frontend(ast.NodeVisitor):
                 continue
             finally:
                 self.next_id = checkpoint
-            if not (_index(change) or type(change) is int):
+            if fixed:
+                old = init.format
+                if isinstance(change, Value) and isinstance(change.format, FixedFormat):
+                    operand = change.format
+                elif type(change) in (int, float) and old.from_float(change) == change:
+                    operand = old
+                elif (
+                    _index(change)
+                    and old.frac_bits >= 0
+                    and change.format.bits <= old.int_bits
+                ):
+                    operand = old
+                else:
+                    continue
+                # APyFixed add/sub aligns the binary points, then grows by
+                # one integer bit. After the first update the right operand
+                # can no longer increase the fractional width.
+                first = scalar_format(old.from_bits(0) + operand.from_bits(0))
+                formats[name] = FixedFormat(
+                    first.int_bits + len(indices) - 1, first.frac_bits
+                )
                 continue
-            old = init.format if _index(init) else IndexFormat(init, init)
-            step = change.format if _index(change) else IndexFormat(change, change)
+            if _interval(change) is None:
+                continue
+            if (
+                bounds is None
+                and isinstance(node, ast.For)
+                and type(init) is type(change) is int
+            ):
+                continue  # Keep a compile-time counter usable in later cast widths.
+            old, step = _interval(init), _interval(change)
             full = _index_bounds("imul", step, IndexFormat(0, len(indices)))
             formats[name] = _index_bounds(
                 "iadd" if isinstance(op, ast.Add) else "isub", old, full
@@ -1435,10 +1584,15 @@ class _Frontend(ast.NodeVisitor):
     def repeat(self, node, names, groups, factor, indices, indexed, bounds):
         env = self.env.copy()
         prefix = []
-        counters = {}
-        if bounds is not None or isinstance(node, ast.While):
-            counters = self.counter_formats(node, names, bounds, indices)
-            for name, fmt in counters.items():
+        # Remainder lanes specialize separately; including them here would
+        # count their format growth twice.
+        counters = self.feedback_formats(
+            node, names, bounds, indices[: groups * factor]
+        )
+        for name, fmt in counters.items():
+            if isinstance(fmt, FixedFormat):
+                env[name] = self.feedback_cast(node, prefix, env[name], fmt)
+            else:
                 initial = self.index_operand(node, env[name], prefix)
                 env[name] = self.fresh(fmt)
                 prefix.append(
@@ -1485,13 +1639,24 @@ class _Frontend(ast.NodeVisitor):
         ops, end, flow = self.capture(env, group)
         if flow.skip is True:
             # A guaranteed exit in the first group needs no loop.
-            return None
+            raise _ChangingFeedback
 
         def signature(item):
             return item.format if isinstance(item, Value) else (type(item), item)
 
         for name in names.intersection(env):
             before, after = env[name], end.get(name)
+            if name in counters and isinstance(before.format, FixedFormat):
+                # The adder has one extra carry bit, unreachable within the
+                # proven trip count. This conversion discards no precision.
+                if (
+                    not isinstance(after, Value)
+                    or not isinstance(after.format, FixedFormat)
+                    or after.format.frac_bits != before.format.frac_bits
+                ):
+                    raise _ChangingFeedback
+                end[name] = self.feedback_cast(node, ops, after, before.format)
+                continue
             if name in counters and _index(after) and after.format != before.format:
                 # The per-operation interval ignores the iteration number;
                 # the trip-count proof above gives the tighter feedback type.
@@ -1499,7 +1664,7 @@ class _Frontend(ast.NodeVisitor):
                 ops.append(Operation("icast", (after,), end[name], self.location(node)))
                 continue
             if _map_tuple(before, signature) != _map_tuple(after, signature):
-                return None
+                raise _ChangingFeedback
         outputs = carried.copy()
         constants = {}
         # A local computed only from the induction variable is still static
@@ -1593,7 +1758,12 @@ class _Frontend(ast.NodeVisitor):
             isinstance(node.value, ast.Call)
             and len(node.targets) == 1
             and isinstance(node.targets[0], (ast.Tuple, ast.List))
-            and self.visit(node.value.func) in (enumerate, zip, reversed)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id not in self.env
+            and any(
+                self.constants.get(node.value.func.id) is fn
+                for fn in (enumerate, zip, reversed)
+            )
         ):
             source = self.series(node.value)
             if type(source.length) is not int:
@@ -1667,10 +1837,93 @@ class _Frontend(ast.NodeVisitor):
             node, self.visit(node.target), self.visit(node.value)
         )
 
+    def while_bound(self, node):
+        """Prove progress from a mandatory integer update and a necessary guard."""
+        stores = list(_stores(n for s in node.body for n in ast.walk(s)))
+
+        def invariant(expr):
+            if any(isinstance(n, ast.Name) and n.id in stores for n in ast.walk(expr)):
+                return None
+            if any(
+                isinstance(n, ast.Call)
+                and isinstance(self.helper(n.func), _LocalHelper)
+                for n in ast.walk(expr)
+            ):
+                return None
+            checkpoint = self.next_id
+            try:
+                _, _, value = self.capture(self.env, lambda: self.visit(expr))
+                fmt = _interval(value)
+                return fmt if fmt and value not in self.implicit_ints else None
+            except CompileError:
+                return None
+            finally:
+                self.next_id = checkpoint
+
+        def guards(expr, name):
+            if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+                for part in expr.values:
+                    yield from guards(part, name)
+            elif isinstance(expr, ast.Compare):
+                left = expr.left
+                for op, right in zip(expr.ops, expr.comparators):
+                    symbol = _COMPARISONS.get(type(op))
+                    if symbol and isinstance(left, ast.Name) and left.id == name:
+                        yield symbol, invariant(right)
+                    if symbol and isinstance(right, ast.Name) and right.id == name:
+                        reverse = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
+                        yield reverse.get(symbol, symbol), invariant(left)
+                    left = right
+            elif isinstance(expr, ast.Name) and expr.id == name:
+                yield "!=", IndexFormat(0, 0)
+
+        limits = []
+        for stmt in node.body:
+            # A continue before the update could bypass progress. Break and
+            # return paths need no progress because they leave the loop.
+            if any(isinstance(n, ast.Continue) for n in ast.walk(stmt)):
+                break
+            update = _update(stmt)
+            if update is None:
+                continue
+            name, op, rhs = update
+            initial = self.env.get(name)
+            start = _interval(initial)
+            if not start or initial in self.implicit_ints or stores.count(name) != 1:
+                continue
+            change = invariant(rhs)
+            if change is None or not isinstance(op, (ast.Add, ast.Sub)):
+                continue
+            if isinstance(op, ast.Sub):
+                change = IndexFormat(-change.upper, -change.lower)
+            for symbol, stop in guards(node.test, name):
+                if stop is None:
+                    continue
+                if symbol == "!=":
+                    # A non-unit stride could jump over the sentinel.
+                    if change == IndexFormat(1, 1) and start.upper <= stop.lower:
+                        symbol = "<"
+                    elif change == IndexFormat(-1, -1) and start.lower >= stop.upper:
+                        symbol = ">"
+                if symbol in ("<", "<=") and change.lower > 0:
+                    limits.append(
+                        _trip_count(start, stop, change.lower, symbol == "<=")
+                    )
+                if symbol in (">", ">=") and change.upper < 0:
+                    limits.append(
+                        _trip_count(start, stop, change.upper, symbol == ">=")
+                    )
+        return min(limits, default=None)
+
     def visit_While(self, node):
-        raise self.error(
-            node, "While requires an enclosing with hls.max_iterations(count)"
-        )
+        if isinstance(node.test, ast.Constant) and node.test.value is False:
+            return self.block(node.orelse)
+        limit = self.while_bound(node)
+        if limit is None:
+            raise self.error(
+                node, "While bound not proven; use with hls.max_iterations(count)"
+            )
+        return self.bounded_loop(node, range(limit), 1, None)
 
     def visit_With(self, node):
         outer = self.policy, self.float_mode
@@ -1690,7 +1943,9 @@ class _Frontend(ast.NodeVisitor):
                     raise self.error(
                         node, "max_iterations must enclose exactly one while loop"
                     )
-                return self.bounded_loop(node.body[0], range(context.count), 1, None)
+                return self.bounded_loop(
+                    node.body[0], range(context.count), 1, None, promised=True
+                )
             if item.optional_vars:
                 raise self.error(
                     item.context_expr, "context bindings are not supported"
@@ -1879,9 +2134,148 @@ class _Frontend(ast.NodeVisitor):
     def literal(self, node, number, fmt):
         return self.constant(node, fmt.from_float(number))
 
+    def visit_FunctionDef(self, node):
+        """Bind a nested helper without running its definition or decorators."""
+        args = node.args
+        if node.decorator_list or args.vararg or args.kwarg:
+            raise self.error(
+                node, "decorated or variadic local functions are not supported"
+            )
+        code = next(
+            (
+                c
+                for c in self.code.co_consts
+                if isinstance(c, types.CodeType)
+                and c.co_name == node.name
+                and c.co_firstlineno == self.first + node.lineno - 1
+            ),
+            None,
+        )
+        if code is None:
+            raise self.error(node, "local function source does not match code")
+        # Python evaluates defaults at definition time, captures at call time.
+        param = inspect.Parameter
+        positional = [*args.posonlyargs, *args.args]
+        defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+        params = []
+        for arg, default in zip(
+            positional + args.kwonlyargs, defaults + args.kw_defaults
+        ):
+            kind = (
+                param.POSITIONAL_ONLY
+                if arg in args.posonlyargs
+                else param.KEYWORD_ONLY
+                if arg in args.kwonlyargs
+                else param.POSITIONAL_OR_KEYWORD
+            )
+            params.append(
+                param(
+                    arg.arg,
+                    kind,
+                    default=self.stored(default)
+                    if default is not None
+                    else param.empty,
+                )
+            )
+        self.env[node.name] = _LocalHelper(node, inspect.Signature(params), self, code)
+
+    def helper(self, expr):
+        # Look only in actual lexical bindings, never invoke a descriptor or
+        # a module's __getattr__ to discover a callable.
+        if isinstance(expr, ast.Name) and expr.id in self.env:
+            value = self.env[expr.id]
+            return value if isinstance(value, _LocalHelper) else None
+        if isinstance(expr, ast.Name):
+            func = self.constants.get(expr.id)
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            name = expr.value.id
+            module = self.constants.get(name)
+            if name in self.env or type(module) is not types.ModuleType:
+                return None
+            func = vars(module).get(expr.attr)
+        else:
+            return None
+        if inspect.isfunction(func) and not any(func is f for f in _SYMBOLS):
+            return func
+        return None
+
+    def inline(self, node, func):
+        """Compile a helper's body with fresh locals and the caller's cast policy."""
+        if func in self.call_stack:
+            chain = " -> ".join(f.__name__ for f in (*self.call_stack, func))
+            raise self.error(node, f"recursive call: {chain}")
+        args = [self.stored(arg) for arg in node.args]
+        kwargs = {kw.arg: self.stored(kw.value) for kw in node.keywords}
+        try:
+            if isinstance(func, _LocalHelper):
+                definition = func.definition
+                bound = func.signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                child = copy(func.owner)
+                child.code = func.code
+                child.ops = []
+                child.policy, child.float_mode = self.policy, self.float_mode
+                child.env = {
+                    k: v
+                    for k, v in func.owner.env.items()
+                    if k in func.code.co_freevars
+                }
+                child.constants = {
+                    k: v
+                    for k, v in func.owner.constants.items()
+                    if k in func.code.co_freevars
+                }
+                for name in func.code.co_names:
+                    if name in child.module_globals:
+                        child.constants[name] = child.module_globals[name]
+                    elif name in child.builtins:
+                        child.constants[name] = child.builtins[name]
+            else:
+                if func not in self.sources:
+                    self.sources[func] = _function_source(func)
+                definition, first, lines, source = self.sources[func]
+                bound = inspect.signature(func, follow_wrapped=False).bind(
+                    *args, **kwargs
+                )
+                child = _Frontend(
+                    func, first, lines, source, (), self.policy, self.float_mode
+                )
+            child.call_stack = (*self.call_stack, func)
+            child.sources = self.sources
+            child.implicit_ints = self.implicit_ints
+            child.next_id = self.next_id
+            # Validate defaults like captured constants, but bind them as
+            # locals so a conditional reassignment sees the incoming value.
+            child.env.update(bound.arguments)
+            bound.apply_defaults()
+            for name, value in bound.arguments.items():
+                if name not in child.env:
+                    child.constants[name] = value
+                    ref = ast.copy_location(
+                        ast.Name(id=name, ctx=ast.Load()), definition
+                    )
+                    child.env[name] = child.visit(ref)
+                    del child.constants[name]
+            flow = child.block(definition.body)
+            if flow.returned is not True:
+                raise child.error(
+                    definition, "helper must return a value on every path"
+                )
+        except (TypeError, ValueError) as exc:
+            location = getattr(exc, "location", None) or self.location(node)
+            raise CompileError(
+                f"while inlining {func.__name__}: {exc}", location
+            ) from exc
+        self.ops.extend(child.ops)
+        self.next_id = child.next_id
+        return flow.value
+
     def visit_Call(self, node):
         if any(kw.arg is None for kw in node.keywords):
             raise self.error(node, "keyword unpacking is not supported")
+        helper = self.helper(node.func)
+        if helper is not None:
+            return self.inline(node, helper)
         cast = isinstance(node.func, ast.Attribute) and (
             node.func.attr == "cast" or node.func.attr in _FLOAT_CASTS
         )

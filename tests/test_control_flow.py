@@ -182,7 +182,9 @@ def test_growing_accumulator_and_static_indices():
 
     fmt = F(2, 2)
     kernel = hls.compile(grow, inputs={"x": fmt})
-    assert [op.result.format.int_bits for op in kernel.operations] == [3, 4, 5, 6]
+    assert kernel.operation_counts()["for"] == 1
+    assert kernel.operation_counts()["add"] == 1
+    assert kernel.output.format == F(6, 2)
     for fn in (grow, indexed):
         kernel = hls.compile(fn, inputs={"x": fmt})
         for raw in range(16):

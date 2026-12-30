@@ -759,6 +759,10 @@ floating-point addition and accumulator contexts.
    format joins. Verify first-match ordering and guards in `match`/`case`,
    and compare `enumerate`, `zip` and `reversed` with Python on empty,
    unequal and runtime-bounded inputs.
+   Infer trip counts from integer intervals and monotone counter updates.
+   Check additive feedback widths and initial iterations that change format
+   against Python. Inline source-visible helpers with isolated locals,
+   inherited cast policies and helper source locations; reject recursion.
 4. **Arrays:** Add indexing, updates, reductions, matrix multiplication and
    convolution. Verify shape, aliasing, reduction order and accumulator policy.
 5. **MLIR:** Verify emitted modules, lower numerical operations and compare

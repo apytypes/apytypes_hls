@@ -165,12 +165,15 @@ kernel = hls.compile(feedback, inputs={"x": fmt, "step": fmt})
 kernel.print_ir()
 ```
 
-Ordinary `range` works with static integer bounds and steps. Here
+Ordinary `range` works with static or bounded runtime endpoints. Here
 `hls.range` runs like Python `range`, but the compiler emits two groups
 of three iterations followed by one remaining iteration. Every cast
 stays in order. Index arithmetic and comparisons can stay inside the
-loop. The compiler expands iterations when a carried format changes or
-an index must be static, for example in a fixed-point shift or cast width.
+loop. For a simple fixed-point sum, the compiler infers a feedback
+format wide enough for all iterations. If a cast changes the format on
+the first iteration, the compiler can run that iteration separately and
+keep the rest as a loop. Format-dependent operations can still require
+specializing individual iterations.
 
 `continue` skips the rest of one iteration, `break` exits the innermost
 loop, and `return` exits the whole kernel. This also applies inside an
@@ -219,10 +222,35 @@ result = kernel.evaluate(x=fmt.from_float(1.5), n=3)
 32-bit input. Integer results are supported too. The compiler binds
 `width` and the global `FRAC` at compile time, so neither is a port.
 
-`max_tripcount` caps the range in both Python and hardware. For a
-data-dependent `while`, use `with hls.max_iterations(64):` around one
-loop. This declares a bound rather than interrupting Python; IR replay
-checks it. See [runtime loop bounds](docs/numerics.rst) for examples.
+With these bounds, `range(n)` and `hls.range(n, unroll=2)` need no
+explicit maximum. The compiler can also prove bounds for monotone integer
+loops such as `while n > 0: n -= 1`. When needed, `max_tripcount` caps a
+range in both Python and hardware. In contrast, `with hls.max_iterations(64):`
+declares a termination promise for one `while`; IR replay checks it.
+See [runtime loop bounds](docs/numerics.rst) for examples.
+
+### Helper functions
+
+Ordinary Python helpers are inlined automatically. No decorator is needed.
+
+```python
+def scale(x, gain, width=8):
+    return (x * gain).cast(width, 4)
+
+
+def cascade(x, gain, n):
+    for _ in range(n):
+        x = scale(x, gain)
+    return x
+
+
+fmt = hls.FixedFormat(8, 4)
+kernel = hls.compile(cascade, inputs={"x": fmt, "gain": fmt, "n": hls.IndexFormat(0, 12)})
+```
+
+The compiler reads the helper's source rather than calling it. It specializes
+each call to its arguments and active rounding settings. Recursive calls,
+variadic signatures and unsupported side effects are rejected.
 
 ## Choosing an exporter
 

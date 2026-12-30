@@ -183,6 +183,18 @@ def _vectors():
                     break
         return steps
 
+    def accumulated(x, n):
+        acc = x
+        for i in hls.range(n, unroll=3):
+            acc += x
+        return acc.cast(3, 1)
+
+    def inferred(x, n):
+        while n > 0:
+            x = accumulated(x, n % 6)
+            n -= 3
+        return x
+
     def paired(x, n):
         y = x
         for i, (a, b) in enumerate(
@@ -198,7 +210,7 @@ def _vectors():
         return (x - y).cast(3, 1)
 
     fmt = F(3, 1)
-    for fn in (bounded, count, paired):
+    for fn in (bounded, count, paired, accumulated, inferred):
         kernel = hls.compile(fn, inputs={"x": fmt, "n": hls.IndexFormat(0, 15)})
         cases = []
         for x, n in product(range(16), repeat=2):

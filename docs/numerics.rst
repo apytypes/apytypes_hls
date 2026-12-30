@@ -16,9 +16,32 @@ floating point in one operation.
 Cast arguments and shift distances must be known at compile time. For
 example, ``x.cast(frac_bits=x.frac_bits - 1)`` uses format information,
 whereas a shift by another scalar input depends on runtime data.
-Arbitrary helper calls, arrays and stochastic rounding
-are not supported. A :class:`~apytypes_hls.CompileError` identifies the
+Arrays and stochastic rounding are not supported.
+A :class:`~apytypes_hls.CompileError` identifies the
 offending source location when available.
+
+Calling Python helpers
+----------------------
+
+Call a Python function directly; no decorator is required. The compiler
+inlines helpers with readable source, including nested definitions. It
+binds positional and keyword arguments, applies defaults and specializes
+each call independently. A literal or static argument can therefore set
+a cast width. A runtime integer port cannot.
+
+.. code-block:: python
+
+   def resize(x, width=4):
+       return x.cast(width, 2)
+
+   def two_widths(x):
+       return resize(x), resize(x, width=6)
+
+The helper has its own locals. Its returns, including early tuple returns,
+continue at the call site. Arithmetic inherits the caller's active cast
+and quantization settings. Source locations point into the helper body.
+The compiler does not execute the helper. Recursion, indirect dispatch,
+variadic arguments and mutation of external state are not supported.
 
 Integer ports and static parameters
 -----------------------------------
@@ -102,8 +125,8 @@ one Python returns on that path. Later operations use the common format,
 which can affect their precision and rounding. To compare raw bits with
 Python, use the same explicit casts in the reference at each join.
 
-Use ``for i in range(start, stop, step)`` with static integers and a nonzero
-step. Python's one- and two-argument forms also work. When loop-carried
+Use ``for i in range(start, stop, step)`` with integer endpoints and a nonzero
+static step. Python's one- and two-argument forms also work. When loop-carried
 formats stay the same, the compiler can keep the index in a single loop:
 
 .. code-block:: python
@@ -123,11 +146,23 @@ ports and intermediates to fit in signed 64 bits. XLS uses the inferred
 two's-complement width and expands loops when emitting XLS IR. Replay
 checks the declared input bounds; hardware callers must respect them.
 
-The compiler still specializes iterations when an index determines a
-cast width, a fixed-point shift distance or a nested range bound, or
-when a carried format changes. For example, ``acc += x`` can widen on
-every step. Cast in the loop if you intend to round or wrap on each step.
-The compiler never inserts that accumulator cast.
+Loop-carried formats
+~~~~~~~~~~~~~~~~~~~~
+
+For a simple fixed-point accumulator such as ``acc += x``, with invariant
+``x`` and at most N positive updates, the feedback format uses the larger
+fractional width and the larger integer width plus N. This is the format
+obtained by applying APyTypes addition N times, not a smaller estimate
+based on the magnitude of the sum. A shorter runtime loop still returns
+the common format. Conversions into and out of the feedback register are
+exact. To round or wrap after each step, write an explicit cast in the loop.
+
+For integer counters the compiler bounds the initial value plus the
+possible increments. When formats stabilize after initial iterations,
+those iterations can run separately at their original precision. The
+remaining iterations share a loop body. If a width keeps changing, or
+an index determines a cast width or shift distance, the compiler can
+still specialize individual iterations.
 
 To group iterations, use :func:`apytypes_hls.range` with a positive integer
 ``unroll``. For example, ``hls.range(7, unroll=3)`` runs seven iterations in
@@ -186,8 +221,16 @@ unchanged.
 Runtime loop bounds
 ~~~~~~~~~~~~~~~~~~~
 
-For a runtime start or stop, use ``hls.range`` with a static
-``max_tripcount``. It caps the number of iterations, not the stop value.
+For ``range`` and ``hls.range``, the compiler infers a maximum trip count
+from the inclusive integer intervals of the start and stop. A positive
+step uses the smallest start and largest stop; a negative step uses the
+opposite endpoints. For example, ``range(1, n, 2)`` with
+``IndexFormat(0, 10)`` needs at most five iterations. The actual iteration
+count still depends on ``n``. An integer port declared as plain ``int`` is
+not itself a loop budget: use explicit bounds or a cap.
+
+An explicit ``hls.range`` with static ``max_tripcount``
+caps the number of iterations, not the stop value.
 Python and hardware both take the first few elements of the original
 range, up to that cap. Bounds are evaluated once on entry. The step must
 be a nonzero static integer and can be negative.
@@ -199,8 +242,13 @@ be a nonzero static integer and can be negative.
            x = (x + i).cast(8, 4)
        return x
 
-For a condition that changes during iteration, wrap exactly one ``while``
-loop in :func:`~apytypes_hls.max_iterations`. A zero-trip loop leaves
+For ``while``, the compiler looks for an integer counter that advances
+toward a loop-invariant limit on every continuing path. For example,
+``while n > 0: n -= 2`` with ``IndexFormat(0, 9)`` needs at most five
+iterations. A zero or wrong-sign increment, a moving limit or a
+``continue`` that can bypass the update may prevent this proof.
+When no bound can be proven, wrap exactly one ``while`` loop in
+:func:`~apytypes_hls.max_iterations`. A zero-trip loop leaves
 existing bindings unchanged. Initialize any locals needed after the loop
 before entering it.
 
