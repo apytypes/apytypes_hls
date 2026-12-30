@@ -2,20 +2,11 @@
 
 from apytypes import QuantizationMode
 
+from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import temporary_prefix
 from .ir import CompileError, FixedFormat, Kernel, Operation
 
 _BINARY = {"add": "+", "sub": "-", "mul": "*"}
-_ROUNDING = {
-    "TO_NEG": "AC_TRN",
-    "TO_ZERO": "AC_TRN_ZERO",
-    "TIES_POS": "AC_RND",
-    "TIES_NEG": "AC_RND_MIN_INF",
-    "TIES_ZERO": "AC_RND_ZERO",
-    "TIES_AWAY": "AC_RND_INF",
-    "TIES_EVEN": "AC_RND_CONV",
-    "TIES_ODD": "AC_RND_CONV_ODD",
-}
 _OVERFLOW = {"WRAP": "AC_WRAP", "SAT": "AC_SAT"}
 
 
@@ -34,9 +25,9 @@ def _type(fmt: FixedFormat, *modes: str) -> str:
 
 
 def _cast(op: Operation, arg: str) -> str:
-    quant = _ROUNDING.get(QuantizationMode(op.quantization.value).name)
+    quant = rounding(op, "ac_fixed")
     overflow = _OVERFLOW.get(op.overflow.name)
-    if not quant or not overflow:
+    if not overflow:
         raise CompileError(f"unsupported ac_fixed {op.label()}", op.location)
     src, dst = op.operands[0].format, op.result.format
     shift = dst.frac_bits - src.frac_bits
@@ -54,8 +45,7 @@ def _cast(op: Operation, arg: str) -> str:
 
 def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit a typed function, preserving the binary point of every result."""
-    reserved = {"main", "ac_fixed", "ac_int", *_ROUNDING.values(), *_OVERFLOW.values()}
-    prefix = temporary_prefix(kernel, reserved=reserved)
+    prefix = temporary_prefix(kernel, reserved=RESERVED)
     for op in kernel.operations:
         if not isinstance(op.result.format, FixedFormat):
             raise CompileError(
@@ -78,15 +68,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         fmt = op.result.format
         decl = f"    {_type(fmt)} {name}"
         if op.opcode == "const":
-            # Use word slices, not a host float or an oversized integer literal.
-            lines.append(f"{decl} = 0;")
-            for offset in range(0, fmt.bits, 32):
-                width = min(32, fmt.bits - offset)
-                word = (op.immediate >> offset) & 0xFFFFFFFF
-                if word:
-                    lines.append(
-                        f"    {name}.set_slc({offset}, ac_int<{width}, false>(0x{word:x}u));"
-                    )
+            lines.extend(raw_fixed(name, fmt.bits, fmt.int_bits, op.immediate))
             continue
         if op.opcode in ("shl", "shr"):
             lines.extend(

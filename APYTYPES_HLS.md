@@ -450,6 +450,12 @@ nonstandard formats and each rounding mode independently for every backend.
 
 ### Floating-point C++ operators
 
+For Catapult, the mixed-precision example uses `ac_float<12,2,5,Q>`
+for the product and `ac_float<12,2,8,Q>` for the sum. The two extra
+mantissa bits store the sign and explicit leading bit. The destination
+type records each operation's rounding mode. This mapping targets finite,
+normal arithmetic and unsigned zero semantics, not IEEE bit encodings.
+
 Bambu TrueFloat is configured per function, so the exporter rejects the
 mixed-precision example rather than widening its product. Dynamatic export
 likewise requires a uniform binary32 or binary64 kernel.

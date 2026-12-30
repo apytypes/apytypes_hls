@@ -1,6 +1,6 @@
 """Choose the source language, numeric implementation and matching launcher."""
 
-from . import ac_fixed, portable, vitis
+from . import ac_fixed, ac_float, portable, vitis
 from .float_c import emit_float
 from .ir import FloatFormat, Kernel
 
@@ -13,6 +13,8 @@ def emit_cpp(kernel: Kernel, target: str | None, allow_flush_to_zero: bool) -> s
         target = "vitis" if floating else "ac_fixed"
     if target == "vitis":
         return vitis.emit_cpp(kernel, allow_flush_to_zero=allow_flush_to_zero)
+    if target == "ac_float" or (target == "catapult" and floating):
+        return ac_float.emit_cpp(kernel, target)
     if target in ("ac_fixed", "catapult"):
         return ac_fixed.emit_cpp(kernel, target)
     if target not in ("bambu", "dynamatic"):

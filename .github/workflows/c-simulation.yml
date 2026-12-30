@@ -37,4 +37,7 @@ jobs:
         env:
           AP_FIXED_INCLUDE: ${{ github.workspace }}/xilinx-ap-types/include
           AC_FIXED_INCLUDE: ${{ github.workspace }}/ac-types/include
-        run: python -m pytest -v tests/test_vitis.py::test_c_simulation tests/test_ac_fixed.py::test_c_simulation
+          AC_FLOAT_INCLUDE: ${{ github.workspace }}/ac-types/include
+        run: >-
+          python -m pytest -v tests/test_vitis.py::test_c_simulation
+          tests/test_ac_fixed.py::test_c_simulation tests/test_ac_float.py::test_c_simulation

@@ -22,9 +22,9 @@ in the source. It does not run the function or specialize it to sample values.
    * - Export Vitis HLS C++
      - :doc:`Supported subset <vitis>`
      - :ref:`Opt in to flush-to-zero <vitis-float>`
-   * - Export :doc:`Algorithmic C++ <portable>` (default) or Catapult
-     - Signed ``ac_fixed``
-     - No
+   * - Export :doc:`Algorithmic C++ <portable>` or Catapult
+     - Signed ``ac_fixed`` (default)
+     - :ref:`Finite ac_float arithmetic <ac-float>`
    * - Export a Bambu project
      - ``ac_fixed`` or portable C99
      - Uniform TrueFloat format

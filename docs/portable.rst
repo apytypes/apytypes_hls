@@ -41,6 +41,52 @@ Algorithmic C and Catapult exports reject these modes. A saturating cast
 that loses high bits during APyTypes alignment is rejected. Fixed-point
 division is not supported.
 
+.. _ac-float:
+
+Algorithmic C floating point
+----------------------------
+
+For a floating-point :class:`~apytypes_hls.Kernel`, select ``"catapult"``
+for a marked top function or ``"ac_float"`` for the same C++ without
+the pragma. Unlike the Bambu TrueFloat path, these targets allow a
+different :class:`~apytypes_hls.FloatFormat` at each operation.
+
+.. doctest:: ac_float
+
+   >>> import apytypes_hls as hls
+   >>> from mixed_precision import multiply_add
+   >>> half, bf16 = hls.FloatFormat(5, 10), hls.FloatFormat(8, 7)
+   >>> kernel = hls.compile(multiply_add, inputs={"u": half, "v": half, "c": bf16})
+   >>> cpp = kernel.export_cpp("catapult")
+   >>> "#pragma hls_design top" in cpp
+   True
+   >>> print("\n".join(line for line in cpp.splitlines() if line.startswith("    ")))
+       ac_float<12, 2, 5, AC_RND_CONV> vv0 = u * v;
+       ac_float<12, 2, 8, AC_RND_CONV> vv1;
+       vv1.add(vv0, c);
+       return vv1;
+
+The `HLSLibs ac_float type <https://github.com/hlslibs/ac_types/blob/master/include/ac_float.h>`_
+uses a signed fixed-point mantissa and signed exponent. For ``float<E,M,B>``
+with standard bias, the exporter uses ``ac_float<M+2, 2, E, Q>``. The two
+extra bits hold the sign and explicit leading bit. The product rounds
+before the addition, whose destination supplies its own rounding mode.
+Unary signs, constants, addition, subtraction, multiplication, division
+and casts support the eight rounding modes listed above. Division widens
+the numerator before computing the quotient to avoid premature truncation.
+
+**Use numeric values, not raw bit patterns.** Construct AC inputs from
+the values of the :class:`~apytypes.APyFloat` samples, not ``to_bits()``.
+For example, the AC equivalent of binary16 has a 12-bit mantissa and
+a 5-bit exponent, not a 16-bit IEEE layout. Use finite normal operands
+and intermediates or zero, with nonzero divisors. AC saturates on overflow,
+has a different underflow range and does not distinguish the signs of zero.
+The exporter rejects nonstandard biases, exponent widths below two,
+unsupported rounding modes, and NaN, infinity and negative-zero constants.
+Multiplication and division support up to 29 exponent bits because their
+internal AC result needs an additional exponent bit.
+It cannot check the range of runtime inputs or intermediate values.
+
 Generate a project
 ------------------
 
@@ -154,9 +200,9 @@ design against :meth:`~apytypes_hls.Kernel.evaluate` for your application.
 Verification
 ------------
 
-Set ``AC_FIXED_INCLUDE`` to the HLSLibs ``include`` directory to enable
-Algorithmic C simulation with a C++14 compiler. Run
-``python -m pytest tests/test_ac_fixed.py tests/test_portable.py tests/test_float_c.py``.
+Set ``AC_FIXED_INCLUDE`` and ``AC_FLOAT_INCLUDE`` to the HLSLibs ``include``
+directory to enable Algorithmic C simulation with a C++14 compiler. Run
+``python -m pytest tests/test_ac_fixed.py tests/test_ac_float.py tests/test_portable.py tests/test_float_c.py``.
 The host tests use Clang for ``_BitInt`` and a C99 compiler for portable C.
 
 The RTL workflow installs Bambu and builds Dynamatic in separate Linux jobs.

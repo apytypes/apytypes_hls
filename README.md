@@ -128,10 +128,16 @@ APyTypes 0.5.1.
 | Target | Fixed point | Floating point |
 |---|---|---|
 | `kernel.export_cpp()` | Signed `ac_fixed<W,I,true>` | Vitis, opt-in only |
-| `kernel.export_cpp("catapult")` | `ac_fixed` with a top-function pragma | Not supported |
+| `kernel.export_cpp("catapult")` | `ac_fixed` | `ac_float` with per-operation precision and rounding |
 | `kernel.export_project("bambu")` | `ac_fixed`; C99 for `TO_POS` and `TO_AWAY` | TrueFloat, one format and rounding mode per function |
 | `kernel.export_project("dynamatic")` | `_BitInt` up to 32 bits, C99 up to 64 bits | Uniform binary32 or binary64, ties to even |
 | `kernel.export_cpp("vitis")` | `ap_fixed` | `ap_float`, opt-in only |
+
+Catapult export marks the top function. Use `kernel.export_cpp("ac_float")`
+for the same floating-point source without the pragma. Algorithmic C ports
+carry **numeric values**, not packed APyFloat bits. Use standard biases,
+finite normal inputs and intermediates or zero, and nonzero divisors.
+Overflow saturates, underflow differs, and zero has no sign.
 
 Width limits apply to **every intermediate**. For standalone fixed-point C99,
 use `kernel.export_c(target, force_c99=True)` or pass the same flag to
@@ -210,7 +216,9 @@ python -m pytest
 and 3.13 on Windows and macOS. [C++ CI](.github/workflows/c-simulation.yml)
 compares generated C++ with APyTypes over all 128 pairs of two small input
 formats and 16 Algorithmic C or 14 Vitis cast policies. To run locally, set
-`AC_FIXED_INCLUDE` to the [HLSLibs headers](https://github.com/hlslibs/ac_types/tree/master/include) or
+`AC_FIXED_INCLUDE` and `AC_FLOAT_INCLUDE` to the
+[HLSLibs headers](https://github.com/hlslibs/ac_types/tree/master/include)
+for fixed- and floating-point simulation respectively, or set
 `AP_FIXED_INCLUDE` to the `include` directory of the
 [Xilinx simulation headers](https://github.com/Xilinx/HLS_arbitrary_Precision_Types)
 and rerun pytest with a C++14 compiler (`g++` by default, or set `CXX`).

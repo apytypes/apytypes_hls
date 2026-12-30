@@ -449,8 +449,10 @@ class Kernel:
         ----------
         target : str, optional
             Defaults to ``"ac_fixed"`` for fixed point and ``"vitis"`` for
-            floating point. Use ``"catapult"`` to mark the Algorithmic C top
-            function, or ``"bambu"`` or ``"dynamatic"`` for project source.
+            floating point. Use ``"ac_float"`` for Algorithmic C floating
+            point, ``"catapult"`` to select the corresponding AC type and
+            mark the top function, or ``"bambu"`` or ``"dynamatic"`` for
+            project source.
         allow_flush_to_zero : bool, optional
             Allow Vitis ap_float to flush subnormals. Does not change replay
             or relax rounding checks.
@@ -467,6 +469,12 @@ class Kernel:
             If the target cannot represent the kernel.
         ValueError
             If the target is unknown.
+
+        Notes
+        -----
+        Algorithmic C floating-point ports carry numeric values, not packed
+        :class:`~apytypes.APyFloat` encodings. Use finite normal arithmetic
+        or zero. Overflow, underflow and signed zero differ from APyTypes.
         """
         from ._export import emit_cpp
 

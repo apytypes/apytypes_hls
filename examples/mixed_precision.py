@@ -23,6 +23,8 @@ if __name__ == "__main__":
             kernel = hls.compile(multiply_add, inputs=inputs)
             reference = multiply_add(**inputs)
         kernel.print_ir()
+        # Catapult can use a different ac_float type at each rounding site.
+        print(kernel.export_cpp("catapult"))
         if mode == QuantizationMode.TIES_EVEN:
             # Vitis can flush subnormals; the TO_ZERO rounding mode is unsupported.
             print(kernel.export_cpp(allow_flush_to_zero=True))
