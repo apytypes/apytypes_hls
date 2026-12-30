@@ -105,8 +105,40 @@ To group iterations, use :func:`apytypes_hls.range` with a positive integer
 Python. For a stable loop the compiler repeats three copies of the body
 twice and emits the final iteration separately. It does not reassociate
 the arithmetic. :meth:`~apytypes_hls.Kernel.operation_counts` counts those
-four copies, not seven executions. Dynamic bounds, ``while``, loop
-``else``, ``break``, ``continue`` and returns inside loops are unsupported.
+four copies, not seven executions. Dynamic bounds and ``while`` are unsupported.
+
+Loop exits
+~~~~~~~~~~
+
+Use ``continue`` to skip the rest of one iteration, ``break`` to leave the
+innermost loop, or ``return`` to leave the entire kernel. Assignments made
+before a ``break`` or ``continue`` take effect. For example:
+
+.. code-block:: python
+
+   def advance(x, step):
+       for i in hls.range(7, unroll=3):
+           if x == 0:
+               return x
+           if i == 2:
+               continue
+           x = (x + step).cast(4, 4)
+           if x >= 3:
+               break
+       else:
+           return -x
+       return x
+
+Here a ``break`` keeps the updated ``x`` and skips the loop's ``else``.
+The ``else`` runs on normal exhaustion, including an empty range.
+As with conditional returns, all reachable results widen to a common
+format. The return paths must cover every possible input.
+
+The trip count is an upper bound. An exit in the middle of a group
+skips the remaining lanes and any tail iterations, except that
+``continue`` resumes at the next lane. C and C++ check the stop flag
+after writing the group's results. Combinational XLS instead selects
+the first exiting iteration's results over all later ones.
 
 Fixed point: match the caller's cast policy
 -------------------------------------------

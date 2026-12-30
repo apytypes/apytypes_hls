@@ -151,6 +151,20 @@ def _vectors():
                 x = (x - (i % -4)).cast(3, 2)
         return x
 
+    def exits(x, y):
+        for i in hls.range(7, unroll=3):
+            x = (x + y).cast(3, 1)
+            if x == 0:
+                return (x - i).cast(3, 1)
+            if x > 2:
+                break
+            if x < y:
+                continue
+            x = (x - 1).cast(3, 1)
+        else:
+            return (x + 1).cast(3, 1)
+        return (x + i).cast(3, 1)
+
     def swap(x, y):
         for _ in range(3):
             old = x
@@ -189,6 +203,7 @@ def _vectors():
         (tiny, F(1, 0), F(1, 0)),
         (controlled, F(3, 2), F(2, 3)),
         (indexed, F(3, 2), F(2, 3)),
+        (exits, F(3, 1), F(3, 1)),
         (swap, F(2, 2), F(2, 2)),
     ]:
         kernel = hls.compile(fn, inputs={"x": a, "y": b})

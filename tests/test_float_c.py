@@ -86,6 +86,12 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
 
     def feedback(x, y):
         for i in hls.range(5, unroll=2):
+            if x < y:
+                return -x
+            if x == i:
+                continue
+            if x > 2:
+                break
             x = x - y if x > i - 2 else x + i
         return x
 

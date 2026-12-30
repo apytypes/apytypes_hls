@@ -172,6 +172,10 @@ stays in order. Index arithmetic and comparisons can stay inside the
 loop. The compiler expands iterations when a carried format changes or
 an index must be static, for example in a fixed-point shift or cast width.
 
+`continue` skips the rest of one iteration, `break` exits the innermost
+loop, and `return` exits the whole kernel. This also applies inside an
+unrolled group. A loop's `else` runs only on normal exhaustion.
+
 ## Choosing an exporter
 
 | Target | Fixed point | Floating point |
@@ -251,8 +255,8 @@ widths and custom biases still raise `hls.CompileError`. Python replay
 continues to use APyTypes semantics.
 
 Unsupported syntax raises `hls.CompileError`. Dynamic loop bounds, `while`,
-`break`, `continue`, returns inside loops, arrays, saved contexts,
-stochastic rounding, general scheduling, MLIR and direct RTL generation
+arrays, saved contexts, stochastic rounding, general scheduling, MLIR
+and direct RTL generation
 are outside this implementation. See the
 [design and implementation plan](APYTYPES_HLS.md) for the roadmap.
 

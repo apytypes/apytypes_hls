@@ -751,7 +751,8 @@ floating-point addition and accumulator contexts.
 3. **Control flow:** Preserve conditionals, bounded loops, signed induction
    variables and index arithmetic. Test both branches, descending ranges,
    changing accumulator widths and trip counts not divisible by the unroll
-   factor.
+   factor. Check that `continue`, `break` and early returns respect nested
+   loop boundaries, partially unrolled groups and loop `else` clauses.
 4. **Arrays:** Add indexing, updates, reductions, matrix multiplication and
    convolution. Verify shape, aliasing, reduction order and accumulator policy.
 5. **MLIR:** Verify emitted modules, lower numerical operations and compare

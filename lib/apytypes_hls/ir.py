@@ -454,13 +454,14 @@ class If:
 
 @dataclass(frozen=True)
 class For:
-    """Repeat a region a positive, static number of times.
+    """Repeat a region up to a positive, static trip count.
 
     Arguments start at the initial values. Each iteration rebinds them in
     parallel from the leading outputs. Any additional outputs are locals
     defined in the loop, available after the final iteration.
     If present, the induction value is start + iteration * step. For grouped
     iterations this is the first index in the group and step is the group stride.
+    If stop is present, exit after committing the first group that yields true.
     """
 
     trip_count: int
@@ -472,6 +473,7 @@ class For:
     induction: Value | None = None
     start: int = 0
     step: int = 1
+    stop: Value | None = None
     opcode = "for"
 
 
@@ -514,6 +516,8 @@ def _print_block(ops, indent):
                 yield f"{indent}}} else {{"
             yield from _print_block(region.operations, indent + "  ")
             yield f"{indent}  yield {_values(region.outputs)}".rstrip()
+            if isinstance(op, For) and op.stop is not None:
+                yield f"{indent}  break if {op.stop}"
         types = ", ".join(str(v.format) for v in op.results)
         suffix = f" : {types}" if types else ""
         yield f"{indent}}}{suffix}"
@@ -542,6 +546,8 @@ def _execute(ops, values):
                 values.update(zip(op.arguments, outputs))
                 _execute(op.body.operations, values)
                 outputs = [values[v] for v in op.body.outputs]
+                if op.stop is not None and values[op.stop]:
+                    break
         values.update(zip(op.results, outputs))
 
 
@@ -630,6 +636,8 @@ class Kernel:
                 regions = [("then", op.then_body), ("else", op.else_body)]
             else:
                 lines.append(f'  "{control}" [shape=box, label="for {op.trip_count}"];')
+                if op.stop is not None:
+                    lines.append(f'  "{op.stop}" -> "{control}" [label="break"];')
                 if op.induction is not None:
                     v = op.induction
                     lines.append(f'  "{v}" [label="{v} : {v.format}"];')

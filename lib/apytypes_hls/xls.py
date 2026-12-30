@@ -254,6 +254,7 @@ class _Emitter:
             else:
                 # Snapshot all yields before rebinding arguments, including swaps.
                 outputs = [self.values[v] for v in op.initial]
+                stopped = None
                 for iteration in range(op.trip_count):
                     if op.induction is not None:
                         width = op.induction.format.bits
@@ -263,7 +264,22 @@ class _Emitter:
                         )
                     self.values.update(zip(op.arguments, outputs))
                     self.block(op.body.operations)
-                    outputs = [self.values[v] for v in op.body.outputs]
+                    current = [self.values[v] for v in op.body.outputs]
+                    # The exiting iteration commits its updates. Freeze all
+                    # yields, including the exit index and result, thereafter.
+                    if stopped is not None:
+                        current = [
+                            self.select(stopped, old, new)
+                            for old, new in zip(outputs, current)
+                        ]
+                    outputs = current
+                    if op.stop is not None:
+                        stop = self.values[op.stop]
+                        stopped = (
+                            stop
+                            if stopped is None
+                            else self.node(1, f"or({stopped}, {stop})")
+                        )
                 self.values.update(zip(op.results, outputs))
 
 

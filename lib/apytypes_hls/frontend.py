@@ -279,12 +279,41 @@ def compile(
         _CastPolicy(quantization, overflow),
         float_quantization,
     )
-    result = frontend.block(definition.body)
-    if not isinstance(result, Value) or _index(result):
+    flow = frontend.block(definition.body)
+    result = flow.value
+    if flow.returned is not True or not isinstance(result, Value) or _index(result):
         raise frontend.error(
             definition, "expected an APyFixed, APyFloat or bool return value"
         )
     return Kernel(definition.name, tuple(params), tuple(frontend.ops), result)
+
+
+def _has_exit(stmt):
+    """Does a path leave this block before reaching a common continuation?"""
+    if isinstance(stmt, (ast.Break, ast.Continue, ast.Return)):
+        return True
+    if isinstance(stmt, ast.If):
+        return any(_has_exit(s) for s in stmt.body + stmt.orelse)
+    if isinstance(stmt, ast.With):
+        return any(_has_exit(s) for s in stmt.body)
+    # A nested loop handles its own exits and propagates any return flag.
+    return False
+
+
+@dataclass(frozen=True)
+class _Flow:
+    """Which continuations are disabled, either statically or by an SSA flag."""
+
+    skip: bool | Value = False  # remainder of this block / iteration
+    stop: bool | Value = False  # remaining iterations of this loop
+    returned: bool | Value = False  # all enclosing loops and the function tail
+    value: Value | int | float | None = None
+
+    def next_iteration(self):
+        return _Flow(self.stop, self.stop, self.returned, self.value)
+
+    def after_loop(self):
+        return _Flow(self.returned, self.returned, self.returned, self.value)
 
 
 class _Frontend(ast.NodeVisitor):
@@ -396,18 +425,37 @@ class _Frontend(ast.NodeVisitor):
                 and isinstance(stmt.value.value, str)
             ):
                 continue  # Docstring.
-            # A guard return makes the continuation part of the other path.
-            # Ordinary assignment-only branches share a single continuation.
-            if isinstance(stmt, ast.If) and any(
-                isinstance(n, ast.Return) for n in ast.walk(stmt)
-            ):
+            # Keep the continuation in the live arms of nested guards. In
+            # particular, its locals need not exist on the terminating path.
+            if isinstance(stmt, ast.If) and _has_exit(stmt):
                 tail = statements[i + 1 :]
                 branch = ast.If(stmt.test, stmt.body + tail, stmt.orelse + tail)
                 return self.visit(ast.copy_location(branch, stmt))
-            result = self.visit(stmt)
-            if result is not None:
-                return result
-        return None
+            flow = self.visit(stmt)
+            if flow is not None and flow.skip is not False:
+                tail = statements[i + 1 :]
+                if not tail or flow.skip is True:
+                    return flow
+                return self.guard(stmt, flow, lambda: self.block(tail))
+        return _Flow()
+
+    def guard(self, node, flow, run):
+        """Run a continuation only on paths that have not already exited."""
+        if flow.skip is False:
+            return run()
+        if flow.skip is True:
+            return flow
+        # On the skipped arm the predicate is known to be true. Propagate
+        # that fact so two unconditional returns still form a total return.
+        skipped = _Flow(
+            True,
+            True if flow.stop == flow.skip else flow.stop,
+            True if flow.returned == flow.skip else flow.returned,
+            flow.value,
+        )
+        return self.merge_paths(
+            node, flow.skip, ([], self.env, skipped), self.capture(self.env, run)
+        )
 
     def exact_literal(self, node, number, fmt):
         # Neither comparison thresholds nor branch results should round or
@@ -566,6 +614,14 @@ class _Frontend(ast.NodeVisitor):
             ops.append(Operation("const", (), result, loc, immediate=value.to_bits()))
             return result
 
+        def numeric_index(ops, index, other):
+            # Several integer exits can meet before the typed fallback.
+            conversions, _, result = self.capture(
+                self.env, lambda: self.from_index(node, index, other.format, exact=True)
+            )
+            ops.extend(conversions)
+            return result
+
         def widen(ops, value, fmt):
             if value.format == fmt:
                 return value
@@ -594,7 +650,19 @@ class _Frontend(ast.NodeVisitor):
 
         left, right, results = [], [], []
         for a, b in pairs:
-            if _index(a) or _index(b) or (type(a) is int and type(b) is int):
+            if (
+                _index(a)
+                and isinstance(b, Value)
+                and isinstance(b.format, (FixedFormat, FloatFormat))
+            ):
+                a = numeric_index(yes, a, b)
+            elif (
+                _index(b)
+                and isinstance(a, Value)
+                and isinstance(a.format, (FixedFormat, FloatFormat))
+            ):
+                b = numeric_index(no, b, a)
+            elif _index(a) or _index(b) or (type(a) is int and type(b) is int):
                 a = self.index_operand(node, a, yes)
                 b = self.index_operand(node, b, no)
             if self.is_boolean(a) or self.is_boolean(b):
@@ -629,25 +697,83 @@ class _Frontend(ast.NodeVisitor):
         test = self.condition(node.test)
         if not isinstance(test, (Comparison, Value)):
             return self.block(node.body if test else node.orelse)
-        yes, then_env, a = self.capture(self.env, lambda: self.block(node.body))
-        no, else_env, b = self.capture(self.env, lambda: self.block(node.orelse))
-        if a is not None or b is not None:
-            return self.merge(node, test, yes, no, [(a, b)])[0]
+        return self.merge_paths(
+            node,
+            test,
+            self.capture(self.env, lambda: self.block(node.body)),
+            self.capture(self.env, lambda: self.block(node.orelse)),
+        )
+
+    def merge_paths(self, node, test, then_path, else_path):
+        yes, then_env, a = then_path
+        no, else_env, b = else_path
+        if a.returned is True and b.returned is True:
+            value = self.merge(node, test, yes, no, [(a.value, b.value)])[0]
+            return _Flow(True, True, True, value)
+
+        def inactive(ops, value):
+            # A result unused on this arm still needs a well-typed SSA yield.
+            if not isinstance(value, Value):
+                return value
+            if _index(value):
+                return self.index_operand(node, value.format.lower, ops)
+            zero = self.fresh(value.format)
+            ops.append(Operation("const", (), zero, self.location(node), immediate=0))
+            return zero
+
+        def dead_env(ops, live):
+            return {
+                name: v if self.env.get(name) == v else inactive(ops, v)
+                for name, v in live.items()
+            }
+
+        # A returned path does not constrain the surviving locals' formats.
+        if a.returned is True:
+            then_env = dead_env(yes, else_env)
+        if b.returned is True:
+            else_env = dead_env(no, then_env)
 
         # Only definitely assigned locals are visible beyond the join.
         merged = {}
-        pairs = {}
-        for name, a in then_env.items():
+        locals_to_merge = []
+        pairs = []
+        for name, left in then_env.items():
             if name not in else_env:
                 continue
-            b = else_env[name]
-            if type(a) is type(b) and a == b:
-                merged[name] = a
+            right = else_env[name]
+            if type(left) is type(right) and left == right:
+                merged[name] = left
             else:
-                pairs[name] = (a, b)
-        results = self.merge(node, test, yes, no, pairs.values())
-        merged.update(zip(pairs, results))
+                locals_to_merge.append(name)
+                pairs.append((left, right))
+
+        # A break also skips the current lane; a return does both. Share
+        # identical predicates rather than yielding three copies of the flag.
+        flags = [(a.skip, b.skip), (a.stop, b.stop), (a.returned, b.returned)]
+        flag_slots = {}
+        for pair in flags:
+            if pair[0] != pair[1] and pair not in flag_slots:
+                flag_slots[pair] = len(pairs)
+                pairs.append(pair)
+        value = a.value if a.value is not None else b.value
+        merge_value = a.value != b.value and (
+            isinstance(value, Value) or (a.value is not None and b.value is not None)
+        )
+        if merge_value:
+            pairs.append(
+                (
+                    a.value if a.value is not None else inactive(yes, b.value),
+                    b.value if b.value is not None else inactive(no, a.value),
+                )
+            )
+        results = self.merge(node, test, yes, no, pairs)
+        merged.update(zip(locals_to_merge, results))
         self.env = merged
+        predicates = (
+            results[flag_slots[pair]] if pair in flag_slots else pair[0]
+            for pair in flags
+        )
+        return _Flow(*predicates, results[-1] if merge_value else value)
 
     def visit_IfExp(self, node):
         test = self.condition(node.test)
@@ -678,22 +804,26 @@ class _Frontend(ast.NodeVisitor):
         return hls_range(*args, unroll=factor), factor
 
     def visit_For(self, node):
-        if not isinstance(node.target, ast.Name) or node.orelse:
-            raise self.error(node, "expected a simple range loop without else")
+        if not isinstance(node.target, ast.Name):
+            raise self.error(node, "expected a simple range loop")
         indices, factor = self.loop_range(node.iter)
         if not indices:
-            return
+            return self.block(node.orelse)
         target = node.target.id
         nodes = [n for stmt in node.body for n in ast.walk(stmt)]
-        if any(isinstance(n, ast.Return) for n in nodes):
-            raise self.error(node, "return inside a loop is not supported")
         names = {
             n.id
             for n in nodes
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
         }
-        indexed = any(isinstance(n, ast.Name) and n.id == target for n in nodes)
+        # A break exposes the actual exit index, even if the body never
+        # otherwise reads it.
+        indexed = any(
+            isinstance(n, ast.Break) or (isinstance(n, ast.Name) and n.id == target)
+            for n in nodes
+        )
         groups, remainder = divmod(len(indices), factor)
+        flow = _Flow()
         if groups > 1 and target not in names:
             checkpoint = self.next_id
             try:
@@ -704,9 +834,11 @@ class _Frontend(ast.NodeVisitor):
                 # Retry concrete iterations before reporting a source error.
                 if not indexed:
                     raise
-                repeated = False
-            if repeated:
-                self.env[target] = indices[-1]
+                repeated = None
+            if repeated is not None:
+                flow = repeated
+                if flow.stop == flow.returned or not indexed:
+                    self.env[target] = indices[-1]
                 indices = indices[len(indices) - remainder :]
             else:
                 # Discard names allocated by the speculative group.
@@ -714,8 +846,28 @@ class _Frontend(ast.NodeVisitor):
         # Static-only uses (such as format expressions) and changing widths
         # need a distinct specialization per iteration. Also emit any tail.
         for i in indices:
-            self.env[target] = i
-            self.block(node.body)
+            if flow.stop is True:
+                break
+            flow = self.guard(node, flow, lambda: self.iteration(node, i))
+        if node.orelse:
+            if flow.stop is False:
+                return self.block(node.orelse)
+            if flow.stop is not True:
+                exited = flow.after_loop()
+                if flow.stop == flow.returned:
+                    exited = _Flow(True, True, True, flow.value)
+                return self.merge_paths(
+                    node,
+                    flow.stop,
+                    ([], self.env, exited),
+                    self.capture(self.env, lambda: self.block(node.orelse)),
+                )
+        return flow.after_loop()
+
+    def iteration(self, node, index):
+        if index is not None:
+            self.env[node.target.id] = index
+        return self.block(node.body).next_iteration()
 
     def repeat(self, node, names, groups, factor, indices, indexed):
         env = self.env.copy()
@@ -730,32 +882,38 @@ class _Frontend(ast.NodeVisitor):
             induction = self.fresh(IndexFormat(min(start, last), max(start, last)))
 
         def group():
+            flow = _Flow()
             for lane in range(factor):
-                if induction is not None:
-                    self.env[node.target.id] = (
-                        induction
-                        if lane == 0
-                        else self.index_binary(
-                            node.target, "iadd", induction, lane * indices.step
-                        )
+                index = induction
+                if lane and induction is not None:
+                    index = self.index_binary(
+                        node.target, "iadd", induction, lane * indices.step
                     )
-                self.block(node.body)
+                flow = self.guard(node, flow, lambda: self.iteration(node, index))
+                if flow.stop is True:
+                    break
+            return flow
 
-        ops, end, _ = self.capture(env, group)
+        ops, end, flow = self.capture(env, group)
+        if flow.stop is True:
+            # A guaranteed exit in the first group needs no loop.
+            return None
         for name in names.intersection(env):
             before, after = env[name], end.get(name)
             if isinstance(before, Value):
                 if not isinstance(after, Value) or after.format != before.format:
-                    return False
+                    return None
             elif type(before) is not type(after) or before != after:
-                return False
+                return None
         outputs = carried.copy()
         constants = {}
         # A local computed only from the induction variable is still static
         # after the loop. Recover it from the final group without expanding
         # any iterations, so it can e.g. determine a later shift distance.
         final = {}
-        if induction is not None:
+        # If only a return can stop the loop, every path reaching subsequent
+        # statements ran the last iteration. A break makes this index dynamic.
+        if induction is not None and flow.stop == flow.returned:
             final[induction] = last
             for op in ops:
                 if (
@@ -772,7 +930,13 @@ class _Frontend(ast.NodeVisitor):
                     outputs.append(name)
                 else:
                     constants[name] = value
-        body = Region(tuple(ops), tuple(end[k] for k in outputs))
+        if induction is not None and flow.stop != flow.returned:
+            outputs.append(node.target.id)
+        yields = [end[k] for k in outputs]
+        for value in (flow.stop, flow.returned, flow.value):
+            if isinstance(value, Value) and value not in yields:
+                yields.append(value)
+        body = Region(tuple(ops), tuple(yields))
         results = tuple(self.fresh(v.format) for v in body.outputs)
         self.ops.append(
             For(
@@ -785,22 +949,36 @@ class _Frontend(ast.NodeVisitor):
                 induction,
                 start,
                 step,
+                flow.stop if isinstance(flow.stop, Value) else None,
             )
         )
         self.env.update(constants)
         self.env.update(zip(outputs, results))
-        return True
+        bindings = dict(zip(yields, results))
+        stop = bindings.get(flow.stop, flow.stop)
+        return _Flow(
+            stop,
+            stop,
+            bindings.get(flow.returned, flow.returned),
+            bindings.get(flow.value, flow.value),
+        )
+
+    def visit_Break(self, node):
+        return _Flow(True, True)
+
+    def visit_Continue(self, node):
+        return _Flow(True)
 
     def visit_Return(self, node):
         value = self.visit(node.value) if node.value else None
         if self.is_boolean(value):
-            return self.boolean_value(node.value, value, self.ops)
+            value = self.boolean_value(node.value, value, self.ops)
         # A numeric literal can take its format from the opposite return.
         if not isinstance(value, Value) and type(value) not in (int, float):
             raise self.error(
                 node, "expected an APyFixed, APyFloat or bool return value"
             )
-        return value
+        return _Flow(True, True, True, value)
 
     def visit_Assign(self, node):
         if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):

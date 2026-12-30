@@ -133,6 +133,8 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
         block(body.operations)
         for result, src in zip(results, body.outputs):
             lines.append(f"    {names[result]} = {names[src]};")
+        if loop is not None and loop.stop is not None:
+            lines.append(f"    if ({names[loop.stop]}) break;")
         for i in range(start, len(lines)):
             lines[i] = "    " + lines[i]
 

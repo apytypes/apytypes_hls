@@ -139,6 +139,12 @@ def test_c_simulation(tmp_path):
 
     def feedback(x, y):
         for i in hls.range(5, unroll=2):
+            if x == y:
+                return -x
+            if x < -2:
+                break
+            if x == i:
+                continue
             x = x + y if x < i - 2 else x - y
         return x
 
