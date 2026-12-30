@@ -41,7 +41,7 @@ jobs:
             curl --fail --location --retry 3 -o bambu.AppImage \
               https://release.bambuhls.eu/bambu-2024.10.AppImage
           fi
-          echo "BAMBU_SHA256  bambu.AppImage" | sha256sum --check
+          echo "e4f0214496a5d35de1932975b0f41cd95bc33a53a904fc565d6c2cb01df40773  bambu.AppImage" | sha256sum --check
           chmod +x bambu.AppImage
           # Extract rather than requiring FUSE on the runner.
           ./bambu.AppImage --appimage-extract > /dev/null
