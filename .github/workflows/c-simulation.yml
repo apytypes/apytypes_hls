@@ -1,0 +1,33 @@
+name: C++ simulation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install package and tests
+        run: python -m pip install ".[test]"
+      - name: Check out Xilinx simulation headers
+        uses: actions/checkout@v6
+        with:
+          repository: Xilinx/HLS_arbitrary_Precision_Types
+          ref: 200a9aecaadf471592558540dc5a88256cbf880f
+          path: xilinx-ap-types
+          persist-credentials: false
+      - name: Compare generated C++ with APyTypes
+        env:
+          AP_FIXED_INCLUDE: ${{ github.workspace }}/xilinx-ap-types/include
+        run: python -m pytest -v tests/test_vitis.py::test_c_simulation
