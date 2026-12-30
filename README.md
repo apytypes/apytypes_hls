@@ -1,8 +1,8 @@
 # apytypes_hls
 
-Compile [APyTypes](https://github.com/apytypes/apytypes) scalar functions
+Compile [APyTypes](https://apytypes.org/) scalar functions
 with branches and bounded loops into typed IR. Inspect and replay fixed-point
-and floating-point kernels. Generate source for Bambu, Catapult, Dynamatic
+and floating-point kernels. Generate source for Bambu, Catapult, Dynamatic, Google XLS
 or Vitis HLS. Compilation uses
 the input **formats**, not the sample values, and does not run the original
 function.
@@ -179,6 +179,7 @@ are expanded at compile time rather than silently narrowing results.
 | `kernel.export_cpp("catapult")` | `ac_fixed` | `ac_float` with per-operation precision and rounding |
 | `kernel.export_project("bambu")` | `ac_fixed`; C99 for `TO_POS` and `TO_AWAY` | TrueFloat, one format and rounding mode per function |
 | `kernel.export_project("dynamatic")` | `_BitInt` up to 32 bits, C99 up to 64 bits | Uniform binary32 or binary64, ties to even |
+| `kernel.export_project("xls")` | Native Google XLS IR and a combinational Verilog launcher | Not supported |
 | `kernel.export_cpp("vitis")` | `ap_fixed` | `ap_float`, opt-in only |
 
 Catapult export marks the top function. Use `kernel.export_cpp("ac_float")`
@@ -189,26 +190,43 @@ Overflow saturates, underflow differs, and zero has no sign.
 
 Width limits apply to **every intermediate**. For standalone fixed-point C99,
 use `kernel.export_c(target, force_c99=True)` or pass the same flag to
-`export_project`. Only the integer C paths use raw two's-complement ports.
+`export_project`. The integer C paths and XLS use raw two's-complement ports.
 For Bambu floating point, use the generated launcher: compiling the C file
 alone does **not** implement custom precision. See the
 [export guide](docs/portable.rst) for supported modes and simulation limits.
 
-The [open-source HLS example](examples/open_source.py) uses
-`kernel.export_project(target)` to write filter and floating-point multiply-add
-projects with separate launchers. From the repository root:
+Use `kernel.export_xls()` for [Google XLS](https://google.github.io/xls/) IR
+alone. XLS preserves exact bit widths, including products wider than 64 bits.
+It lowers branches to selects and fully expands bounded loops. The
+[XLS example](examples/xls.py) covers the fixed-point filter; this backend
+does not support division or floating point.
+
+The [export gallery](https://apytypes.github.io/apytypes_hls/auto_examples/)
+shows the generated files for each target. Run any of the standalone
+examples from the repository root to write the supported kernels under `build/hls`:
 
 ```sh
-python examples/open_source.py
+python examples/vitis.py
+python examples/bambu.py
+python examples/dynamatic.py
+python examples/catapult.py
+python examples/xls.py
+```
+
+Bambu, Dynamatic and XLS projects include a launcher for each kernel:
+
+```sh
 sh build/hls/bambu/run.sh       # requires bambu on PATH
 sh build/hls/dynamatic/run.sh   # set DYNAMATIC_DIR to the absolute build root
+sh build/hls/xls/run.sh         # requires opt_main and codegen_main on PATH
 sh build/hls/bambu-float/run.sh       # TrueFloat: E=6, M=12, bias=10
 sh build/hls/dynamatic-float/run.sh   # binary32
 ```
 
 Only the selected shell script invokes an HLS tool. The
 [RTL workflow](.github/workflows/rtl.yml) installs each compiler in a
-separate job and checks that it produces top-level RTL for both kernels.
+separate job and checks for top-level RTL. For XLS it also simulates the
+generated Verilog with Icarus and compares raw output bits with APyTypes.
 
 ## Vitis and general limitations
 
@@ -240,8 +258,9 @@ are outside this implementation. See the
 ## Documentation
 
 The [documentation](https://apytypes.github.io/apytypes_hls/) is built
-with Sphinx from [docs/](docs/) and the public API docstrings. To check
-the examples and build the HTML site from the repository root:
+with Sphinx from [docs/](docs/) and the public API docstrings.
+Sphinx-Gallery runs the [export examples](examples/) during the build.
+To check the examples and build the HTML site from the repository root:
 
 ```sh
 python -m pip install -e ".[docs]"

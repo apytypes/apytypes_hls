@@ -1,4 +1,4 @@
-"""Check the C bit patterns independently of both optional HLS installations."""
+"""Check portable C and Google XLS against common APyTypes reference vectors."""
 
 import os
 import shutil
@@ -316,3 +316,53 @@ def test_rtl_generation(tmp_path, target, case):
         f"{kernel.name}.v" if target == "bambu" else f"out/hdl/{kernel.name}.vhd"
     )
     assert rtl.is_file() and rtl.stat().st_size > 0, f"Missing or empty RTL: {rtl}"
+
+
+def _xls_testbench(kernel, cases):
+    """Drive exact-width raw inputs and fail on mismatches, including unknown bits."""
+    width = kernel.output.format.bits
+    lines = ["module tb;", f"wire [{width - 1}:0] result;"]
+    for v in kernel.inputs:
+        lines.append(f"reg [{v.format.bits - 1}:0] {v.name};")
+    ports = ", ".join(v.name for v in kernel.inputs)
+    lines.extend([f"{kernel.name} dut({ports}, result);", "initial begin"])
+    for raw, expected in cases:
+        for v, bits in zip(kernel.inputs, raw):
+            lines.append(f"  {v.name} = {v.format.bits}'h{bits:x};")
+        lines.append(
+            f"  #1 if (result !== {width}'h{expected:x}) "
+            f'$fatal(1, "{kernel.name}{raw}: expected {expected:x}, got %h", result);'
+        )
+    return "\n".join([*lines, "end", "endmodule", ""])
+
+
+def _xls_vectors():
+    yield filter_kernel(), [((40, 8, 8), 28)]
+    yield from _vectors()
+
+    def wide_product(x, y):
+        return x * y
+
+    fmt = F(22, 18)
+    kernel = hls.compile(wide_product, inputs={"x": fmt, "y": fmt})
+    yield kernel, [
+        ((x, y), (fmt.from_bits(x) * fmt.from_bits(y)).to_bits())
+        for x, y in product(_edges(fmt), repeat=2)
+    ]
+
+
+def test_rtl_generation_xls(tmp_path):
+    for tool in ("opt_main", "codegen_main", "iverilog", "vvp"):
+        if not shutil.which(tool):
+            pytest.skip(f"{tool} not installed")
+    for kernel, cases in _xls_vectors():
+        files = kernel.export_project("xls")
+        files["tb.v"] = _xls_testbench(kernel, cases)
+        for name, text in files.items():
+            (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
+        for command in (
+            ["sh", "run.sh"],
+            ["iverilog", "-g2012", "-o", "sim", f"{kernel.name}.v", "tb.v"],
+            ["vvp", "sim"],
+        ):
+            subprocess.run(command, cwd=tmp_path, check=True, timeout=60)

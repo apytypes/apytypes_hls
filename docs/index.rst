@@ -19,18 +19,21 @@ in the source. It does not run the function or specialize it to sample values.
    * - Inspect rounding
      - At casts
      - At arithmetic operations and casts
-   * - Export Vitis HLS C++
+   * - Export :doc:`Vitis HLS C++ <auto_examples/vitis>`
      - :doc:`Supported subset <vitis>`
      - :ref:`Opt in to flush-to-zero <vitis-float>`
-   * - Export :doc:`Algorithmic C++ <portable>` or Catapult
+   * - Export :doc:`Algorithmic C++ <portable>` or :doc:`Catapult <auto_examples/catapult>`
      - Signed ``ac_fixed`` (default)
      - :ref:`Finite ac_float arithmetic <ac-float>`
-   * - Export a Bambu project
+   * - Export a :doc:`Bambu <auto_examples/bambu>` project
      - ``ac_fixed`` or portable C99
      - Uniform TrueFloat format
-   * - Export a Dynamatic project
+   * - Export a :doc:`Dynamatic <auto_examples/dynamatic>` project
      - ``_BitInt`` or portable C99
      - Binary32 or binary64
+   * - Export a :doc:`Google XLS <auto_examples/xls>` project
+     - Exact-width XLS IR and combinational Verilog
+     - Not supported
 
 Start with :doc:`getting-started` to follow an eight-bit filter step from
 Python source to raw output bits. The
@@ -43,6 +46,7 @@ rounding rules, see the `APyTypes documentation <https://apytypes.org/>`_.
 
    getting-started
    numerics
+   auto_examples/index
    vitis
    portable
    api

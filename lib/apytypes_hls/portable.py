@@ -1,8 +1,7 @@
 """Fixed-point C with portable unsigned words or exact-width Clang integers."""
 
-from apytypes import QuantizationMode
-
 from ._c_common import emit_block, temporary_prefix
+from ._fixed_common import integer_rounding
 from .ir import BoolFormat, CompileError, FloatFormat, Kernel, Operation
 
 
@@ -94,21 +93,7 @@ class _Emitter:
 
     def cast(self, op: Operation, name: str, x: str) -> str:
         src, dst = op.operands[0].format, op.result.format
-        # APyTypes gives the fixed and floating spellings the same enum value.
-        mode = QuantizationMode(op.quantization.value).name
-        if mode not in {
-            "TO_NEG",
-            "TO_ZERO",
-            "TO_POS",
-            "TO_AWAY",
-            "TIES_POS",
-            "TIES_NEG",
-            "TIES_ZERO",
-            "TIES_AWAY",
-            "TIES_EVEN",
-            "TIES_ODD",
-        } or op.overflow.name not in ("WRAP", "SAT"):
-            raise CompileError(f"unsupported C {op.label()}", op.location)
+        mode = integer_rounding(op, "C")
         shift = dst.frac_bits - src.frac_bits
         if op.overflow.name == "SAT" and src.bits + shift > 64:
             # APyTypes 0.5.1 can lose the high bits before clamping here.

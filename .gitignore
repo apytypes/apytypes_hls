@@ -8,3 +8,4 @@ pytest-cache-files-*/
 .ruff_cache/
 build/
 dist/
+docs/auto_examples/

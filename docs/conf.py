@@ -10,11 +10,29 @@ extensions = [
     "sphinx.ext.doctest",
     "sphinx.ext.intersphinx",
     "sphinx.ext.napoleon",
+    "sphinx_gallery.gen_gallery",
 ]
+sphinx_gallery_conf = {
+    "examples_dirs": "../examples",
+    "gallery_dirs": "auto_examples",
+    "ignore_pattern": r"^(?!(bambu|catapult|dynamatic|vitis|xls)\.py$)",
+    "filename_pattern": r"\.py$",
+    "within_subsection_order": "FileNameSortKey",
+    # Regenerate files even when only the exporter has changed.
+    "run_stale_examples": True,
+    "capture_repr": (),
+    "image_scrapers": (),
+    "reset_modules": (),
+    "notebook_extensions": set(),
+    "write_computation_times": False,
+    "min_reported_time": 1,
+}
 intersphinx_mapping = {"apytypes": ("https://apytypes.org/", None)}
 napoleon_google_docstring = False
 napoleon_preprocess_types = True
 html_theme = "furo"
+html_static_path = ["_static"]
+html_css_files = ["gallery.css"]
 html_title = f"{project} {release}"
 html_baseurl = "https://apytypes.github.io/apytypes_hls/"
 autodoc_member_order = "bysource"

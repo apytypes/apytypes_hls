@@ -1,0 +1,18 @@
+/* Use the actual links as labels for these plot-free examples. */
+.sphx-glr-thumbcontainer img,
+.sphx-glr-thumbnail-title,
+.sphx-glr-thumbcontainer[tooltip]:hover::before,
+.sphx-glr-thumbcontainer[tooltip]:hover::after {
+    display: none;
+}
+
+.sphx-glr-thumbcontainer p,
+.sphx-glr-thumbcontainer a.internal {
+    position: static;
+    padding: 0;
+    text-align: center;
+}
+
+.sphx-glr-thumbcontainer p a span {
+    display: inline;
+}

@@ -687,17 +687,39 @@ class Kernel:
 
         return emit_c(self, target, force_c99)
 
+    def export_xls(self) -> str:
+        """Generate Google XLS IR without invoking the XLS toolchain.
+
+        Returns
+        -------
+        str
+            A package with one top function. Fixed-point ports carry raw
+            two's-complement bits; Boolean ports carry one bit. Branches
+            become selects and bounded loops are fully expanded.
+            Reserved names (including the output port ``out``) receive
+            trailing underscores to keep the generated names distinct.
+
+        Raises
+        ------
+        :exc:`~apytypes_hls.CompileError`
+            If the kernel uses floating point, division or an unsupported cast.
+        """
+        from .xls import emit_ir
+
+        return emit_ir(self)
+
     def export_project(self, target: str, *, force_c99: bool = False) -> dict[str, str]:
         """Generate source and a matching synthesis launcher.
 
         Parameters
         ----------
-        target : {"bambu", "dynamatic"}
+        target : {"bambu", "dynamatic", "xls"}
             Bambu uses ac_fixed for fixed point and TrueFloat for floating
             point. Dynamatic uses C with integer or floating-point ports.
+            Google XLS uses :meth:`export_xls` and emits combinational Verilog.
         force_c99 : bool, optional
             Force portable fixed-point C99 instead of Bambu ac_fixed or
-            Dynamatic ``_BitInt``. Does not affect floating-point projects.
+            Dynamatic ``_BitInt``. Does not apply to XLS or floating point.
 
         Returns
         -------

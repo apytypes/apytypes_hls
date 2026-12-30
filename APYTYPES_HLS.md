@@ -744,6 +744,10 @@ floating-point addition and accumulator contexts.
 2. **C++ emitter:** Start with Vitis. Compare raw output bits and formats with
    APyTypes in C simulation. Exhaust small formats and test negative values,
    rounding ties, overflow boundaries and mixed binary points.
+   For [Google XLS](https://google.github.io/xls/), bypass C++ and emit
+   exact-width XLS IR directly. The [XLS example](examples/xls.py) generates
+   a combinational Verilog project. Compare simulated output bits against
+   the same APyTypes vectors used for the integer C exporters.
 3. **Control flow:** Preserve conditionals and bounded loops. Test both
    branches, changing accumulator widths and trip counts not divisible by
    the unroll factor.

@@ -16,15 +16,16 @@ You do not need Vitis or Graphviz for this example. The script prints the
 intermediate representation (IR), operation counts and C++ source, then
 checks the result against the Python function.
 
-To generate source and launch scripts for Bambu and Dynamatic instead, run
-``python examples/open_source.py``. Only running the scripts requires the
-HLS tools. See :doc:`portable` for setup and RTL checks.
+See the :doc:`HLS export examples <auto_examples/index>` for standalone
+scripts and the files they generate for Vitis, Bambu, Dynamatic and
+Catapult. Generating the files does not require the HLS tools.
 
 Compile from formats
 --------------------
 
 The function in :download:`filter_step.py <../examples/filter_step.py>`
-multiplies two inputs, adds a third and narrows the result:
+multiplies two inputs, adds a third and narrows the result with
+:meth:`~apytypes.APyFixed.cast`:
 
 .. literalinclude:: ../examples/filter_step.py
    :pyobject: filter_step
@@ -57,7 +58,10 @@ last operation reduces the sum to eight bits.
 Check the result
 ----------------
 
-Supply APyTypes scalars with the same names and formats for each replay.
+Supply :class:`~apytypes.APyFixed` scalars with the same names and formats
+for each replay. Use :meth:`~apytypes.APyFixed.is_identical` to compare
+the format and stored bits, or :meth:`~apytypes.APyFixed.to_bits` to
+inspect the raw word.
 The output is 0.875, stored as the integer 28 with five fractional bits.
 
 .. doctest::

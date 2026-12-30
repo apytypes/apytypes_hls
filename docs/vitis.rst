@@ -1,49 +1,18 @@
-Export Vitis HLS C++
-====================
+Vitis HLS export limits
+=======================
 
-Generate source
----------------
-
-From the ``examples`` directory, compile the filter and inspect its
-generated signature. Export returns a string; it does not invoke Vitis.
-
-.. doctest::
-
-   >>> import apytypes_hls as hls
-   >>> from filter_step import filter_step
-   >>> signal, gain = hls.FixedFormat(3, 5), hls.FixedFormat(2, 4)
-   >>> kernel = hls.compile(filter_step, inputs={"x": signal, "a": gain, "b": signal})
-   >>> cpp = kernel.export_cpp(target="vitis")
-   >>> print(cpp, end="")
-   #include <ap_fixed.h>
-   <BLANKLINE>
-   ap_fixed<8, 3> filter_step(ap_fixed<8, 3> x, ap_fixed<6, 2> a, ap_fixed<8, 3> b) {
-       ap_fixed<14, 5> v0 = x * a;
-       ap_fixed<15, 6> v1 = v0 + b;
-       ap_fixed<8, 3> v2 = ap_fixed<8, 3, AP_TRN, AP_WRAP>(v1);
-       return v2;
-   }
-
-Save the source for your HLS project:
-
-.. code-block:: python
-
-   from pathlib import Path
-
-   Path("filter_step.cpp").write_text(cpp, encoding="utf-8")
-
-The first parameter of ``ap_fixed<W,I>`` is the **total** width, so
-``fixed<3,5>`` becomes ``ap_fixed<8,3>``. The cast constructor on the
-last assignment applies the quantization and overflow modes. A fixed-point
-shift copies the raw bit range into a differently scaled type instead of
-shifting the stored word.
+See the :doc:`Vitis HLS example <auto_examples/vitis>` to generate and
+download both source files. Export does not invoke Vitis.
 
 Fixed-point operations
 ----------------------
 
 The exporter handles signed fixed-point constants, unary signs, addition,
-subtraction, multiplication, constant shifts and casts. All the rounding
-modes below work with both ``WRAP`` (AP_WRAP) and ``SAT`` (AP_SAT).
+subtraction, multiplication, constant shifts and casts. A shift copies the
+raw bit range into a differently scaled type instead of shifting the stored word.
+
+Each :class:`~apytypes.QuantizationMode` below works with both supported
+:class:`~apytypes.OverflowMode` settings: ``WRAP`` (AP_WRAP) and ``SAT`` (AP_SAT).
 
 .. list-table::
    :header-rows: 1
@@ -85,31 +54,11 @@ By default, the exporter rejects floating-point kernels.
 `Vitis ap_float <https://docs.amd.com/r/en-US/ug1399-vitis-hls/Arbitrary-Precision-Floating-Point-Library-ap_float-int-W-int-E>`_
 flushes subnormal operands and results to zero and treats NaNs as quiet.
 Even normal inputs can produce subnormal intermediate results. If you can
-accept these differences, opt in **at export**. The flag does not change
-the graph or make Python replay flush subnormals.
+accept these differences, pass ``allow_flush_to_zero=True`` to
+:meth:`~apytypes_hls.Kernel.export_cpp`. The flag does not change the
+graph or make Python replay flush subnormals.
 
-.. doctest:: floating
-
-   >>> import apytypes_hls as hls
-   >>> from apytypes import QuantizationMode
-   >>> from mixed_precision import multiply_add
-   >>> half, bf16 = hls.FloatFormat(5, 10), hls.FloatFormat(8, 7)
-   >>> kernel = hls.compile(multiply_add, inputs={"u": half, "v": half, "c": bf16},
-   ...                      float_quantization=QuantizationMode.TIES_EVEN)
-   >>> cpp = kernel.export_cpp(allow_flush_to_zero=True)
-   >>> print(cpp, end="")
-   #include <ap_float.h>
-   // Vitis ap_float flushes subnormal operands and results to zero.
-   <BLANKLINE>
-   ap_float<19, 8> multiply_add(ap_float<16, 5> u, ap_float<16, 5> v, ap_float<16, 8> c) {
-       ap_float<16, 5> vv0 = u * v;
-       ap_float<19, 8> vv1 = ap_float<19, 8>(vv0) + ap_float<19, 8>(c);
-       return vv1;
-   }
-
-The product rounds to binary16 before the addition. The exporter converts
-both operands to the inferred addition format rather than relying on C++
-promotion rules. It supports floating-point constants, unary signs,
+The exporter supports floating-point constants, unary signs,
 ``+``, ``-``, ``*``, ``/`` and casts, subject to these checks:
 
 * Each binary operation and cast must round to nearest with ties to even
@@ -118,7 +67,7 @@ promotion rules. It supports floating-point constants, unary signs,
   never substitutes a supported mode.
 * Inputs and intermediate results must use the standard exponent bias,
   4–16 exponent bits and 4–64 significand bits including the implicit bit.
-  APyTypes counts only the stored fraction in ``man_bits``.
+  :attr:`apytypes.APyFloat.man_bits` counts only the stored fraction.
 * Raw constants use ``bits_ref()`` rather than a conversion through a host
   floating-point literal. Use a Vitis header that provides this API.
 

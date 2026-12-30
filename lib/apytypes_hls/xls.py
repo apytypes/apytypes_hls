@@ -1,0 +1,247 @@
+"""Lower signed fixed-point and Boolean kernels directly to Google XLS IR."""
+
+from dataclasses import dataclass
+
+from ._fixed_common import check_saturation, integer_rounding
+from .ir import (
+    BoolFormat,
+    Comparison,
+    CompileError,
+    FloatFormat,
+    If,
+    Instruction,
+    Kernel,
+    Operation,
+    Value,
+)
+
+_RELATIONS = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge", "==": "eq", "!=": "ne"}
+
+# XLS IR keywords and Verilog keywords that cannot be used as port names.
+_RESERVED = set(
+    """
+    bits block chan false file_number fn next package proc ret token top true
+    always and assign automatic begin buf bufif0 bufif1 case casex casez cell
+    cmos config deassign default defparam design disable edge else end endcase
+    endconfig endfunction endgenerate endmodule endprimitive endspecify endtable
+    endtask event for force forever fork function generate genvar highz0 highz1
+    if ifnone incdir include initial inout input instance integer join large
+    liblist library localparam macromodule medium module nand negedge nmos nor
+    noshowcancelled not notif0 notif1 or output parameter pmos posedge primitive
+    pull0 pull1 pulldown pullup pulsestyle_onevent pulsestyle_ondetect rcmos
+    real realtime reg release repeat rnmos rpmos rtran rtranif0 rtranif1
+    scalared showcancelled signed small specify specparam strong0 strong1
+    supply0 supply1 table task time tran tranif0 tranif1 tri tri0 tri1 triand
+    trior trireg unsigned use uwire vectored wait wand weak0 weak1 while wire
+    wor xnor xor
+    """.split()
+)
+
+
+def _identifier(name: str, taken: set[str]) -> str:
+    if not name.isascii() or not name.isidentifier():
+        raise CompileError(f"unsupported XLS identifier: {name}")
+    if name in _RESERVED or name in taken:
+        name += "_"
+        while name in taken:
+            name += "_"
+    return name
+
+
+@dataclass(frozen=True)
+class _Bits:
+    name: str
+    width: int
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class _Emitter:
+    def __init__(self, kernel: Kernel):
+        self.values: dict[Value, _Bits] = {}
+        taken = {"out"}  # codegen_main's return port
+        for v in kernel.inputs:
+            name = _identifier(v.name, taken)
+            self.values[v] = _Bits(name, v.format.bits)
+            taken.add(name)
+        self.lines: list[str] = []
+        self.prefix = "v"
+        while any(v.name.startswith(self.prefix) for v in kernel.inputs):
+            self.prefix += "v"
+
+    def node(self, width: int, expr: str) -> _Bits:
+        result = _Bits(f"{self.prefix}{len(self.lines)}", width)
+        self.lines.append(f"  {result}: bits[{width}] = {expr}")
+        return result
+
+    def literal(self, width: int, raw: int) -> _Bits:
+        return self.node(width, f"literal(value=0x{raw:x})")
+
+    def slice(self, x: _Bits, start: int, width: int) -> _Bits:
+        if width == x.width:
+            return x
+        return self.node(width, f"bit_slice({x}, start={start}, width={width})")
+
+    def resize(self, x: _Bits, width: int) -> _Bits:
+        if width > x.width:
+            return self.node(width, f"sign_ext({x}, new_bit_count={width})")
+        return self.slice(x, 0, width)
+
+    def pad(self, x: _Bits, count: int) -> _Bits:
+        if not count:
+            return x
+        return self.node(x.width + count, f"concat({x}, {self.literal(count, 0)})")
+
+    def align(self, value: Value, frac: int, width: int) -> _Bits:
+        x = self.pad(self.values[value], frac - value.format.frac_bits)
+        return self.resize(x, width)
+
+    def select(self, test: _Bits, yes: _Bits, no: _Bits) -> _Bits:
+        return self.node(yes.width, f"sel({test}, cases=[{no}, {yes}])")
+
+    def compare(self, condition: Comparison) -> _Bits:
+        a, b = condition.left, condition.right
+        relation = _RELATIONS[condition.symbol]
+        boolean = isinstance(a.format, BoolFormat)
+        if boolean:
+            x, y = self.values[a], self.values[b]
+        else:
+            frac = max(a.format.frac_bits, b.format.frac_bits)
+            width = max(a.format.int_bits, b.format.int_bits) + frac
+            x, y = self.align(a, frac, width), self.align(b, frac, width)
+        if relation not in ("eq", "ne"):
+            relation = ("u" if boolean else "s") + relation
+        return self.node(1, f"{relation}({x}, {y})")
+
+    def rounded(self, x: _Bits, drop: int, mode: str) -> _Bits:
+        """Arithmetic shift gives floor. Add one for the selected remainders."""
+        if drop > x.width and mode.startswith("TIES_"):
+            return self.literal(x.width, 0)
+        distance = self.literal(drop.bit_length(), drop)
+        base = self.node(x.width, f"shra({x}, {distance})")
+        if mode == "TO_NEG":
+            return base
+        rem = self.slice(x, 0, min(drop, x.width))
+        if mode.startswith("TO_"):
+            inc = self.node(1, f"or_reduce({rem})")
+            if mode != "TO_POS":
+                sign = self.slice(x, x.width - 1, 1)
+                if mode == "TO_AWAY":
+                    sign = self.node(1, f"not({sign})")
+                inc = self.node(1, f"and({inc}, {sign})")
+        else:
+            half = self.literal(drop, 1 << (drop - 1))
+            if mode in ("TIES_POS", "TIES_NEG"):
+                relation = "uge" if mode == "TIES_POS" else "ugt"
+                inc = self.node(1, f"{relation}({rem}, {half})")
+            else:
+                if mode in ("TIES_EVEN", "TIES_ODD"):
+                    tie = self.slice(base, 0, 1)
+                else:
+                    tie = self.slice(x, x.width - 1, 1)
+                if mode in ("TIES_ODD", "TIES_AWAY"):
+                    tie = self.node(1, f"not({tie})")
+                above = self.node(1, f"ugt({rem}, {half})")
+                equal = self.node(1, f"eq({rem}, {half})")
+                inc = self.select(equal, tie, above)
+        if x.width > 1:
+            inc = self.node(x.width, f"zero_ext({inc}, new_bit_count={x.width})")
+        return self.node(x.width, f"add({base}, {inc})")
+
+    def cast(self, op: Operation, x: _Bits) -> _Bits:
+        mode = integer_rounding(op, "XLS")
+        check_saturation(op)
+        dst = op.result.format
+        shift = dst.frac_bits - op.operands[0].format.frac_bits
+        if shift < 0:
+            x = self.rounded(x, -shift, mode)
+        elif shift >= dst.bits and op.overflow.name == "WRAP":
+            return self.literal(dst.bits, 0)
+        else:
+            x = self.pad(x, shift)
+        result = self.resize(x, dst.bits)
+        if op.overflow.name == "WRAP" or dst.bits >= x.width:
+            return result
+        # A signed narrowing fits iff sign-extending it restores the original.
+        fits = self.node(1, f"eq({x}, {self.resize(result, x.width)})")
+        negative = self.slice(x, x.width - 1, 1)
+        limit = 1 << (dst.bits - 1)
+        minimum = self.literal(dst.bits, limit)
+        maximum = self.literal(dst.bits, limit - 1)
+        return self.select(fits, result, self.select(negative, minimum, maximum))
+
+    def scalar(self, op: Operation) -> _Bits:
+        fmt = op.result.format
+        if isinstance(fmt, FloatFormat):
+            raise CompileError("XLS does not support floating point", op.location)
+        code = op.opcode
+        if code == "const":
+            return self.literal(fmt.bits, op.immediate)
+        x = self.values[op.operands[0]]
+        if code in ("pos", "shl", "shr"):
+            # APyFixed shifts move only the binary point.
+            return x
+        if code == "cast":
+            return self.cast(op, x)
+        if code == "not":
+            return self.node(1, f"not({x})")
+        if code in _RELATIONS:
+            return self.compare(Comparison(op.operands[0], code, op.operands[1]))
+        if code == "neg":
+            return self.node(fmt.bits, f"neg({self.resize(x, fmt.bits)})")
+        if code == "mul":
+            return self.node(fmt.bits, f"smul({x}, {self.values[op.operands[1]]})")
+        if code in ("add", "sub"):
+            a, b = (self.align(v, fmt.frac_bits, fmt.bits) for v in op.operands)
+            return self.node(fmt.bits, f"{code}({a}, {b})")
+        raise CompileError(f"unsupported XLS operation: {code}", op.location)
+
+    def block(self, operations: tuple[Instruction, ...]) -> None:
+        for op in operations:
+            if isinstance(op, Operation):
+                self.values[op.result] = self.scalar(op)
+            elif isinstance(op, If):
+                c = op.condition
+                test = self.values[c] if isinstance(c, Value) else self.compare(c)
+                self.block(op.then_body.operations)
+                self.block(op.else_body.operations)
+                for result, a, b in zip(
+                    op.results, op.then_body.outputs, op.else_body.outputs
+                ):
+                    self.values[result] = self.select(
+                        test, self.values[a], self.values[b]
+                    )
+            else:
+                # Snapshot all yields before rebinding arguments, including swaps.
+                outputs = [self.values[v] for v in op.initial]
+                for _ in range(op.trip_count):
+                    self.values.update(zip(op.arguments, outputs))
+                    self.block(op.body.operations)
+                    outputs = [self.values[v] for v in op.body.outputs]
+                self.values.update(zip(op.results, outputs))
+
+
+def emit_ir(kernel: Kernel) -> str:
+    """Emit one combinational XLS function with raw, exact-width ports."""
+    name = _identifier(kernel.name, set())
+    if any(isinstance(v.format, FloatFormat) for v in kernel.inputs):
+        raise CompileError("XLS does not support floating-point ports")
+    emitter = _Emitter(kernel)
+    emitter.block(kernel.operations)
+    result = emitter.values[kernel.output]
+    params = ", ".join(
+        f"{emitter.values[v]}: bits[{v.format.bits}]" for v in kernel.inputs
+    )
+    # Even returning a parameter directly needs a return node in XLS IR.
+    return "\n".join(
+        [
+            f"package {name}",
+            "",
+            f"top fn {name}({params}) -> bits[{result.width}] {{",
+            *emitter.lines,
+            f"  ret {emitter.prefix}out: bits[{result.width}] = identity({result})",
+            "}",
+            "",
+        ]
+    )

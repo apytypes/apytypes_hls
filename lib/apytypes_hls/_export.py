@@ -62,8 +62,20 @@ def emit_c(kernel: Kernel, target: str, force_c99: bool) -> str:
 
 
 def emit_project(kernel: Kernel, target: str, force_c99: bool) -> dict[str, str]:
-    source, filename, options = _source(kernel, target, force_c99)
     script = '#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
+    if target == "xls":
+        if not isinstance(force_c99, bool):
+            raise TypeError("force_c99 must be a bool")
+        if force_c99:
+            raise ValueError("force_c99 is not applicable to XLS IR")
+        name = kernel.name
+        source = kernel.export_xls()
+        script += f"""\
+opt_main {name}.ir > {name}.opt.ir
+exec codegen_main --generator=combinational --use_system_verilog=false {name}.opt.ir > {name}.v
+"""
+        return {f"{name}.ir": source, "run.sh": script}
+    source, filename, options = _source(kernel, target, force_c99)
     if target == "bambu":
         script += f"exec bambu {filename} --top-fname={kernel.name}"
         script += f" {options}\n" if options else "\n"

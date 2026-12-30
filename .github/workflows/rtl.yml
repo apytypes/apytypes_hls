@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [bambu, dynamatic]
+        target: [bambu, dynamatic, xls]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -85,7 +85,28 @@ jobs:
           bash ./build.sh --release --use-prebuilt-llvm --threads 2
           echo "DYNAMATIC_DIR=$PWD" >> "$GITHUB_ENV"
 
+      - name: Install Google XLS and Icarus Verilog
+        if: matrix.target == 'xls'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iverilog
+          version=v0.0.0-11598-gfddbb11c8
+          archive=xls-$version-linux-x64
+          curl --fail --location --retry 3 -o xls.tar.gz \
+            "https://github.com/google/xls/releases/download/$version/$archive.tar.gz"
+          echo "8bdf9acc061ec104f2377f003bd1747f1629f02a2f6e7db5c856ab3ec25e6442  xls.tar.gz" | sha256sum --check
+          tar -xzf xls.tar.gz
+          echo "$PWD/$archive" >> "$GITHUB_PATH"
+
+      - name: Generate XLS Verilog and compare simulated bits with APyTypes
+        if: matrix.target == 'xls'
+        run: |
+          for tool in opt_main codegen_main iverilog vvp; do command -v "$tool"; done
+          python -m pytest -vs tests/test_portable.py::test_rtl_generation_xls
+
       - name: Synthesize fixed- and floating-point kernels and verify top-level RTL
+        if: matrix.target != 'xls'
         run: |
           # A missing tool must fail CI, not trigger the local pytest skip.
           if [ "${{ matrix.target }}" = bambu ]; then

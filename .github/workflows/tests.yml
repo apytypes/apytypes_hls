@@ -37,7 +37,11 @@ jobs:
         run: |
           python examples/filter_step.py
           python examples/mixed_precision.py
-          python examples/open_source.py
+          python examples/vitis.py
+          python examples/bambu.py
+          python examples/dynamatic.py
+          python examples/catapult.py
+          python examples/xls.py
       - name: Check HLS launchers and Dynamatic C source
         if: runner.os == 'Linux'
         run: |
@@ -47,3 +51,4 @@ jobs:
             clang -std=c99 -fsyntax-only "build/hls/$target-float/multiply_add.c"
           done
           clang -std=c2x -fsyntax-only build/hls/dynamatic/filter_step.c
+          sh -n build/hls/xls/run.sh

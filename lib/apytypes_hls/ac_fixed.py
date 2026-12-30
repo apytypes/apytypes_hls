@@ -4,6 +4,7 @@ from apytypes import QuantizationMode
 
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, temporary_prefix
+from ._fixed_common import check_saturation
 from .ir import BoolFormat, CompileError, FixedFormat, FloatFormat, Kernel, Operation
 
 _BINARY = {"add": "+", "sub": "-", "mul": "*"}
@@ -31,18 +32,8 @@ def _cast(op: Operation, arg: str) -> str:
     overflow = _OVERFLOW.get(op.overflow.name)
     if not overflow:
         raise CompileError(f"unsupported ac_fixed {op.label()}", op.location)
-    src, dst = op.operands[0].format, op.result.format
-    shift = dst.frac_bits - src.frac_bits
-    if overflow == "AC_SAT" and shift > 0 and src.int_bits > dst.int_bits:
-        # APyTypes 0.5.1 can discard high bits during alignment, before
-        # saturation. Probe the actual library rather than assuming a limb size.
-        minimum = src.from_bits(1 << (src.bits - 1))
-        clamped = minimum.cast(
-            dst.int_bits, dst.frac_bits, op.quantization, op.overflow
-        )
-        if clamped.to_bits() != 1 << (dst.bits - 1):
-            raise CompileError("APyTypes loses bits before saturation", op.location)
-    return f"{_type(dst, quant, overflow)}({arg})"
+    check_saturation(op)
+    return f"{_type(op.result.format, quant, overflow)}({arg})"
 
 
 def emit_cpp(kernel: Kernel, target: str) -> str:

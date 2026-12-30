@@ -5,7 +5,8 @@ What the compiler accepts
 -------------------------
 
 Write a function with named scalar inputs and a single
-APyTypes scalar or Boolean result. Local assignments, unary signs, ``+``, ``-``,
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat` or Boolean result.
+Local assignments, unary signs, ``+``, ``-``,
 ``*``, ``/`` and ``.cast()`` work for both numeric families. Python
 numbers in binary expressions convert to the other operand's format first.
 Two APyTypes operands can have different widths, but cannot mix fixed and
@@ -143,8 +144,8 @@ Unlike the fixed-point settings, the active floating-point rounding mode
 is captured at compilation unless you pass ``float_quantization=``.
 An inline :class:`~apytypes.APyFloatQuantizationContext` changes it locally, and an
 explicit cast mode wins for that cast. Replay uses the recorded modes.
-Literal conversion and ``APyFloat.from_float`` use ties-to-even;
-``APyFloat.from_bits`` preserves the supplied bit pattern.
+Literal conversion and :meth:`~apytypes.APyFloat.from_float` use ties-to-even;
+:meth:`~apytypes.APyFloat.from_bits` preserves the supplied bit pattern.
 
 Consider :download:`mixed_precision.py <../examples/mixed_precision.py>`:
 
