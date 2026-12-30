@@ -89,6 +89,9 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
             x = x - y if x > 0 else x + y
         return x
 
+    def enabled(x, flag):
+        return not flag or -1 < x <= 1
+
     kernel = hls.compile(datapath, inputs={"x": fmt, "y": fmt})
     project = kernel.export_project("dynamatic")
     source = project["datapath.c"]
@@ -100,12 +103,18 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
         pytest.skip("install Clang or GCC for C simulation")
     source += kernel_for(fmt).export_c("dynamatic")
     source += hls.compile(feedback, inputs={"x": fmt, "y": fmt}).export_c("dynamatic")
+    source += hls.compile(enabled, inputs={"x": fmt, "flag": True}).export_c(
+        "dynamatic"
+    )
     source += "\nint main(void) {\n"
     for x, y in [(1.0, 3.0), (-1.25, 0.75), (0.0, -0.5)]:
         expected = float(datapath(fmt.from_float(x), fmt.from_float(y)))
         source += f"    if (datapath({x}, {y}) != {expected!r}) return 1;\n"
         expected = float(feedback(fmt.from_float(x), fmt.from_float(y)))
         source += f"    if (feedback({x}, {y}) != {expected!r}) return 2;\n"
+        for flag in (True, False):
+            expected = int(enabled(fmt.from_float(x), flag))
+            source += f"    if (enabled({x}, {int(flag)}) != {expected}) return 3;\n"
     # A fused multiply-add would instead return a nonzero result.
     d = 2 ** (-(fmt.man_bits // 2 + 2))
     source += f"    return multiply_add({1 + d}, {1 - d}, -1) != 0;\n}}\n"

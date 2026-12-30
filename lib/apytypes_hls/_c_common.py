@@ -1,6 +1,15 @@
 """Names and structured control flow shared by the C and C++ exporters."""
 
-from .ir import CompileError, FloatFormat, If, Kernel, Operation
+from .ir import (
+    BoolFormat,
+    Comparison,
+    CompileError,
+    FloatFormat,
+    If,
+    Kernel,
+    Operation,
+    Value,
+)
 
 _RESERVED = set(
     """
@@ -48,10 +57,26 @@ def _comparison(condition, names, location):
 def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison):
     """Share control and parallel assignments; delegate numeric code to the target."""
 
+    def predicate(test, location):
+        if isinstance(test, Value):
+            return names[test]
+        if isinstance(test.left.format, BoolFormat):
+            return _comparison(test, names, location)
+        return compare(test, names, location)
+
     def declare(v, init=""):
         names[v] = prefix + v.name
         suffix = f" = {init}" if init else ""
-        lines.append(f"    {ctype(v)} {names[v]}{suffix};")
+        kind = "bool" if isinstance(v.format, BoolFormat) else ctype(v)
+        lines.append(f"    {kind} {names[v]}{suffix};")
+
+    def boolean_expr(op):
+        if op.opcode == "const":
+            return "true" if op.immediate else "false"
+        if op.opcode == "not":
+            return f"!{names[op.operands[0]]}"
+        a, b = op.operands
+        return predicate(Comparison(a, op.opcode, b), op.location)
 
     def region(body, results, arguments=()):
         start = len(lines)
@@ -67,12 +92,15 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
     def block(ops):
         for op in ops:
             if isinstance(op, Operation):
+                if isinstance(op.result.format, BoolFormat):
+                    declare(op.result, boolean_expr(op))
+                    continue
                 name = names[op.result] = prefix + op.result.name
                 scalar(op, name, [names[v] for v in op.operands])
             elif isinstance(op, If):
                 for v in op.results:
                     declare(v)
-                test = compare(op.condition, names, op.location)
+                test = predicate(op.condition, op.location)
                 lines.append(f"    if ({test}) {{")
                 region(op.then_body, op.results)
                 lines.append("    } else {")

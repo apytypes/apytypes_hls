@@ -216,11 +216,23 @@ class FloatFormat:
         return f"float<{self.exp_bits},{self.man_bits},{self.bias}>"
 
 
-Scalar = APyFixed | APyFloat
-Format = FixedFormat | FloatFormat
+@dataclass(frozen=True)
+class BoolFormat:
+    """A one-bit logical value, distinct from signed one-bit fixed point."""
+
+    bits = 1
+
+    def __str__(self) -> str:
+        return "bool"
+
+
+Scalar = APyFixed | APyFloat | bool
+Format = FixedFormat | FloatFormat | BoolFormat
 
 
 def scalar_format(value: Scalar) -> Format:
+    if isinstance(value, bool):
+        return BoolFormat()
     if isinstance(value, APyFloat):
         return FloatFormat.of(value)
     return FixedFormat.of(value)
@@ -235,8 +247,8 @@ class Value:
     ----------
     name : str
         Unique identifier within the kernel.
-    format : :class:`~apytypes_hls.FixedFormat` or :class:`~apytypes_hls.FloatFormat`
-        Numerical representation of the value.
+    format : FixedFormat, FloatFormat or BoolFormat
+        Numerical or logical representation of the value.
     """
 
     name: str
@@ -317,15 +329,21 @@ class Operation:
 
         Parameters
         ----------
-        *args : :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
+        *args : APyFixed, APyFloat or bool
             One scalar per operand.
 
         Returns
         -------
-        :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
+        APyFixed, APyFloat or bool
             Result in the inferred format.
         """
         fmt = self.result.format
+        if isinstance(fmt, BoolFormat):
+            if self.opcode == "const":
+                return bool(self.immediate)
+            if self.opcode == "not":
+                return not args[0]
+            return COMPARISONS[self.opcode](*args)
         if self.opcode == "const":
             return fmt.from_bits(self.immediate)
         if isinstance(fmt, FloatFormat):
@@ -381,7 +399,7 @@ class Region:
 class If:
     """Execute one region and bind its outputs to the branch results."""
 
-    condition: Comparison
+    condition: Comparison | Value
     then_body: Region
     else_body: Region
     results: tuple[Value, ...]
@@ -455,7 +473,11 @@ def _execute(ops, values):
             continue
         if isinstance(op, If):
             c = op.condition
-            test = COMPARISONS[c.symbol](values[c.left], values[c.right])
+            test = (
+                values[c]
+                if isinstance(c, Value)
+                else COMPARISONS[c.symbol](values[c.left], values[c.right])
+            )
             region = op.then_body if test else op.else_body
             _execute(region.operations, values)
             outputs = [values[v] for v in region.outputs]
@@ -500,7 +522,7 @@ class Kernel:
         return _walk(self.operations)
 
     def scalar_operations(self) -> Iterator[Operation]:
-        """Visit numeric operations in all regions, including untaken branches."""
+        """Visit scalar operations in all regions, including untaken branches."""
         return (op for op in self.walk() if isinstance(op, Operation))
 
     def print_ir(self, *, file: TextIO | None = None) -> None:
@@ -547,7 +569,8 @@ class Kernel:
                 lines.append(
                     f'  "{control}" [shape=diamond, label="if {op.condition}"];'
                 )
-                for src in (op.condition.left, op.condition.right):
+                c = op.condition
+                for src in (c,) if isinstance(c, Value) else (c.left, c.right):
                     lines.append(f'  "{src}" -> "{control}";')
                 regions = [("then", op.then_body), ("else", op.else_body)]
             else:
@@ -569,12 +592,12 @@ class Kernel:
 
         Parameters
         ----------
-        **inputs : :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
+        **inputs : APyFixed, APyFloat or bool
             Scalar values keyed by parameter name.
 
         Returns
         -------
-        :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
+        APyFixed, APyFloat or bool
             Result computed by APyTypes.
 
         Raises
@@ -586,7 +609,10 @@ class Kernel:
             raise ValueError("input names do not match the compiled kernel")
         for v in self.inputs:
             x = inputs[v.name]
-            if not isinstance(x, (APyFixed, APyFloat)) or scalar_format(x) != v.format:
+            if (
+                not isinstance(x, (APyFixed, APyFloat, bool))
+                or scalar_format(x) != v.format
+            ):
                 raise ValueError(f"{v.name} must have format {v.format}")
         values = {v: inputs[v.name] for v in self.inputs}
         _execute(self.operations, values)

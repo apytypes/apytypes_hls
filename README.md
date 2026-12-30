@@ -126,8 +126,25 @@ APyTypes 0.5.1.
 
 ## Control flow
 
-Use scalar comparisons in `if`/`elif`/`else` statements and conditional
-expressions. Both paths are compiled, but only the selected path runs.
+Use Boolean ports and scalar comparisons in `if`/`elif`/`else` statements,
+conditional expressions and return values. Chains such as `-1 <= x < 1`
+evaluate the middle operand once. Combine Booleans and comparison results
+with `and`, `or` and `not`. Chains, `and` and `or` short-circuit.
+
+```python
+def in_band(x, enabled, bypass):
+    return bypass or (enabled and -1 <= x < 1)
+
+
+fmt = hls.FixedFormat(3, 5)
+kernel = hls.compile(in_band, inputs={"x": fmt, "enabled": bool, "bypass": bool})
+assert kernel.evaluate(x=fmt.from_float(0.5), enabled=True, bypass=False) is True
+```
+
+Use an explicit comparison such as `x != 0` for numeric inputs. In APyTypes
+0.5.1 even an `APyFixed` zero is truthy in Python.
+
+Both paths of a runtime branch are compiled, but only the selected path runs.
 Values that meet at a branch widen automatically. For example, choosing
 between `x` and `-x` keeps the extra integer bit from fixed-point negation
 on both paths. The IR shows the casts, and later operations use that

@@ -174,6 +174,9 @@ def test_c_simulation(tmp_path):
                 x = (x - y).cast(2, 2)
         return -x if x < 0 else x
 
+    def enabled(x, y, flag):
+        return (flag and -1 <= x < y) or (not flag and x == y)
+
     source = ["#include <iostream>"]
     calls = []
     expected = []
@@ -181,6 +184,9 @@ def test_c_simulation(tmp_path):
     kernel = hls.compile(feedback, inputs={"x": x_fmt, "y": y_fmt})
     source.append(kernel.export_cpp("vitis"))
     calls.append("std::cout << feedback(x, y).range().to_uint() << ' ';")
+    kernel = hls.compile(enabled, inputs={"x": x_fmt, "y": y_fmt, "flag": bool})
+    source.append(kernel.export_cpp("vitis"))
+    calls.append("std::cout << enabled(x, y, i % 2) << ' ';")
     modes = [
         QuantizationMode.TRN,
         QuantizationMode.TRN_ZERO,
@@ -217,6 +223,7 @@ def test_c_simulation(tmp_path):
         for j in range(8):
             x, y = x_fmt.from_bits(i), y_fmt.from_bits(j)
             expected.append(feedback(x, y).cast(3, 2).to_bits())
+            expected.append(int(enabled(x, y, bool(i % 2))))
             for q in modes:
                 for o in (OverflowMode.WRAP, OverflowMode.SAT):
                     with APyFixedCastContext(q, o):

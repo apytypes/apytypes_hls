@@ -2,13 +2,28 @@
 
 from . import ac_fixed, ac_float, portable, vitis
 from .float_c import emit_float
-from .ir import FloatFormat, Kernel
+from .ir import BoolFormat, FloatFormat, Kernel
+
+
+def _float_format(kernel: Kernel) -> FloatFormat | None:
+    """A Boolean result alone does not identify the arithmetic backend."""
+    fmt = kernel.output.format
+    if isinstance(fmt, FloatFormat):
+        return fmt
+    if isinstance(fmt, BoolFormat):
+        for value in kernel.inputs:
+            if isinstance(value.format, FloatFormat):
+                return value.format
+        for op in kernel.scalar_operations():
+            if isinstance(op.result.format, FloatFormat):
+                return op.result.format
+    return None
 
 
 def emit_cpp(kernel: Kernel, target: str | None, allow_flush_to_zero: bool) -> str:
     if not isinstance(allow_flush_to_zero, bool):
         raise TypeError("allow_flush_to_zero must be a bool")
-    floating = isinstance(kernel.output.format, FloatFormat)
+    floating = _float_format(kernel) is not None
     if target is None:
         target = "vitis" if floating else "ac_fixed"
     if target == "vitis":
@@ -29,8 +44,9 @@ def _source(kernel: Kernel, target: str, force_c99: bool) -> tuple[str, str, str
     if target not in ("bambu", "dynamatic"):
         raise ValueError(f"unsupported C target: {target}")
     filename = f"{kernel.name}.c"
-    if isinstance(kernel.output.format, FloatFormat):
-        source, options = emit_float(kernel, target)
+    fmt = _float_format(kernel)
+    if fmt is not None:
+        source, options = emit_float(kernel, target, fmt)
         return source, filename, options
     if target == "bambu" and not force_c99 and not ac_fixed.needs_c99(kernel):
         # Infer scalar AC ports instead of a memory bus for the reference.

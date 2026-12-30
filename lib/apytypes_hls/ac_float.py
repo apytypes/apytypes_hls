@@ -2,10 +2,12 @@
 
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, temporary_prefix
-from .ir import CompileError, FloatFormat, Format, Kernel, Operation
+from .ir import BoolFormat, CompileError, FloatFormat, Format, Kernel, Operation
 
 
 def _type(fmt: Format, op: Operation | None = None) -> str:
+    if isinstance(fmt, BoolFormat):
+        return "bool"
     location = op.location if op else None
     if not isinstance(fmt, FloatFormat):
         raise CompileError("ac_float cannot export fixed-point values", location)

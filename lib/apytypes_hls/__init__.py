@@ -3,6 +3,7 @@
 from .directives import range
 from .frontend import compile
 from .ir import (
+    BoolFormat,
     Comparison,
     CompileError,
     FixedFormat,
@@ -17,6 +18,7 @@ from .ir import (
 )
 
 __all__ = [
+    "BoolFormat",
     "CompileError",
     "Comparison",
     "FixedFormat",

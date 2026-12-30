@@ -145,11 +145,21 @@ def test_c_simulation(tmp_path):
     def select(x, y):
         return x if x < 0 else y
 
+    def enabled(x, flag):
+        return flag and -2 < x < 1
+
     kernel = hls.compile(select, inputs={"x": F(5, 10), "y": F(8, 7)})
     source.append(kernel.export_cpp("ac_float"))
+    source.append(
+        hls.compile(enabled, inputs={"x": F(5, 10), "flag": True}).export_cpp(
+            "catapult"
+        )
+    )
     for x, y in ((-1.125, 3.0), (1.125, -3.0)):
         calls.append(f"std::cout << select({x}, {y}).to_double() << ' ';")
         expected.append(float(select(F(5, 10).from_float(x), F(8, 7).from_float(y))))
+        calls.append(f"std::cout << enabled({x}, true) << ' ';")
+        expected.append(int(enabled(F(5, 10).from_float(x), True)))
 
     fmt = F(5, 3)
     values = [-2.0, -1.625, -1.0, -0.75, 0.25, 0.875, 1.0, 1.375, 1.875, 3.0]

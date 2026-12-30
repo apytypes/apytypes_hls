@@ -5,7 +5,7 @@ What the compiler accepts
 -------------------------
 
 Write a function with named scalar inputs and a single
-APyTypes scalar result. Local assignments, unary signs, ``+``, ``-``,
+APyTypes scalar or Boolean result. Local assignments, unary signs, ``+``, ``-``,
 ``*``, ``/`` and ``.cast()`` work for both numeric families. Python
 numbers in binary expressions convert to the other operand's format first.
 Two APyTypes operands can have different widths, but cannot mix fixed and
@@ -21,8 +21,23 @@ offending source location when available.
 Branches and bounded loops
 --------------------------
 
-Use a single comparison (``<``, ``<=``, ``>``, ``>=``, ``==`` or ``!=``) in an
-``if`` statement or conditional expression. Static conditions such as
+Pass ``bool``, :class:`~apytypes_hls.BoolFormat` instances or Boolean samples
+for one-bit logical ports. A sample of ``False`` does not fix that input to
+false. Replay requires actual Python Booleans, not integers 0 and 1.
+Boolean results are returned as ``bool`` in Python, C and C++.
+
+Use comparisons (``<``, ``<=``, ``>``, ``>=``, ``==`` or ``!=``) individually or
+in chains. In ``lo <= x + y < hi`` the sum is computed only once. Chains
+and the logical operators ``and`` and ``or`` skip later operands once the
+result is known. For example, ``x != 0 and 1 / x > 0`` avoids dividing
+by zero. Backend restrictions still apply to operations in guarded code.
+
+Use ``and``, ``or`` and ``not`` only with Booleans or comparison results.
+Numeric scalars require an explicit comparison: even a zero-valued
+``APyFixed`` is truthy in APyTypes 0.5.1. Boolean and numeric results
+cannot merge at a branch.
+
+Static conditions such as
 ``x.bits > 8`` select a path at compile time. Scalar comparisons retain both
 paths; replay and generated code execute only the chosen one. Unlike
 arithmetic operands, comparison thresholds must not be rounded to the

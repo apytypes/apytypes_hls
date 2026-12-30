@@ -25,6 +25,7 @@ from .directives import range as hls_range
 from .ir import (
     ARITHMETIC,
     COMPARISONS,
+    BoolFormat,
     Comparison,
     CompileError,
     FixedFormat,
@@ -138,7 +139,7 @@ class _FloatContext:
 def compile(
     func: Callable,
     *,
-    inputs: Mapping[str, Scalar | Format],
+    inputs: Mapping[str, Scalar | Format | type[bool]],
     quantization: QuantizationMode = QuantizationMode.TRN,
     overflow: OverflowMode = OverflowMode.WRAP,
     float_quantization: QuantizationMode | None = None,
@@ -150,9 +151,9 @@ def compile(
     func : callable
         Scalar function with readable Python source.
     inputs : mapping
-        Map every parameter name to an :class:`~apytypes.APyFixed` or
-        :class:`~apytypes.APyFloat` sample, or a :class:`~apytypes_hls.FixedFormat`
-        or :class:`~apytypes_hls.FloatFormat`. Sample values are ignored.
+        Map every parameter name to an APyFixed, APyFloat or bool sample,
+        or a FixedFormat, FloatFormat or BoolFormat. The type bool is also
+        accepted for Boolean ports. Sample values are ignored.
     quantization : :class:`~apytypes.QuantizationMode`, optional
         Entry rounding mode for fixed-point casts.
         Defaults to :attr:`~apytypes.QuantizationMode.TRN`.
@@ -204,14 +205,15 @@ def compile(
     params = []
     for name in names:
         sample = inputs[name]
-        fmt = (
-            scalar_format(sample)
-            if isinstance(sample, (APyFixed, APyFloat))
-            else sample
-        )
-        if not isinstance(fmt, (FixedFormat, FloatFormat)):
+        if sample is bool:
+            fmt = BoolFormat()
+        elif isinstance(sample, (APyFixed, APyFloat, bool)):
+            fmt = scalar_format(sample)
+        else:
+            fmt = sample
+        if not isinstance(fmt, (FixedFormat, FloatFormat, BoolFormat)):
             raise CompileError(
-                f"{name} must be an APyFixed, APyFloat, FixedFormat or FloatFormat"
+                f"{name} must be an APyFixed, APyFloat, bool, FixedFormat, FloatFormat or BoolFormat"
             )
         params.append(Value(name, fmt))
     if quantization is None or overflow is None:
@@ -232,7 +234,7 @@ def compile(
     result = frontend.block(definition.body)
     if not isinstance(result, Value):
         raise frontend.error(
-            definition, "expected an APyFixed or APyFloat return value"
+            definition, "expected an APyFixed, APyFloat or bool return value"
         )
     return Kernel(definition.name, tuple(params), tuple(frontend.ops), result)
 
@@ -325,31 +327,95 @@ class _Frontend(ast.NodeVisitor):
                     raise self.error(node, "numeric literal is not exact")
         return value
 
+    @staticmethod
+    def is_boolean(value):
+        return isinstance(value, (bool, Comparison)) or (
+            isinstance(value, Value) and isinstance(value.format, BoolFormat)
+        )
+
+    def boolean_value(self, node, value, ops):
+        """Materialize a predicate when it must be stored, yielded or returned."""
+        if isinstance(value, Value):
+            return value
+        result = self.fresh(BoolFormat())
+        if isinstance(value, Comparison):
+            op = Operation(
+                value.symbol, (value.left, value.right), result, self.location(node)
+            )
+        else:
+            op = Operation(
+                "const", (), result, self.location(node), immediate=int(value)
+            )
+        ops.append(op)
+        return result
+
     def visit_Compare(self, node):
-        symbol = _COMPARISONS.get(type(node.ops[0]))
-        if len(node.ops) != 1 or symbol is None:
-            raise self.error(node, "expected a single numeric comparison")
-        left, right = self.visit(node.left), self.visit(node.comparators[0])
+        operands = [node.left, *node.comparators]
+
+        def link(i, left):
+            symbol = _COMPARISONS.get(type(node.ops[i]))
+            if symbol is None:
+                raise self.error(node, "expected a numeric or Boolean comparison")
+            rhs = operands[i + 1]
+            right = self.visit(rhs)
+            if isinstance(right, Comparison) and i + 1 < len(node.ops):
+                right = self.boolean_value(rhs, right, self.ops)
+            test = self.compare(node, symbol, left, right, operands[i], rhs)
+            if i + 1 == len(node.ops):
+                return test
+            # Reuse the middle expression, not its conversion for this pair.
+            return self.short_circuit(node, test, lambda: link(i + 1, right), False)
+
+        return link(0, self.visit(node.left))
+
+    def compare(self, node, symbol, left, right, lhs, rhs):
+        if self.is_boolean(left) or self.is_boolean(right):
+            if not (self.is_boolean(left) and self.is_boolean(right)):
+                raise self.error(node, "cannot compare Boolean and numeric values")
+            if isinstance(left, bool) and isinstance(right, bool):
+                return COMPARISONS[symbol](left, right)
+            left = self.boolean_value(lhs, left, self.ops)
+            right = self.boolean_value(rhs, right, self.ops)
+            return Comparison(left, symbol, right)
         if type(left) in (int, float) and type(right) in (int, float):
             return COMPARISONS[symbol](left, right)
         if isinstance(left, Value) and type(right) in (int, float):
-            rhs = node.comparators[0]
             right = self.constant(rhs, self.exact_literal(rhs, right, left.format))
         elif isinstance(right, Value) and type(left) in (int, float):
-            left = self.constant(
-                node.left, self.exact_literal(node.left, left, right.format)
-            )
+            left = self.constant(lhs, self.exact_literal(lhs, left, right.format))
         if not isinstance(left, Value) or not isinstance(right, Value):
             raise self.error(node, "expected numeric comparison operands")
         if type(left.format) is not type(right.format):
             raise self.error(node, "mixed APyFixed and APyFloat comparison")
         return Comparison(left, symbol, right)
 
-    def condition(self, node):
+    def condition(self, node, *, logical=False):
         test = self.visit(node)
-        if not isinstance(test, Comparison) and type(test) not in (bool, int, float):
-            raise self.error(node, "expected an explicit scalar comparison")
+        if not self.is_boolean(test) and (logical or type(test) not in (int, float)):
+            raise self.error(
+                node, "expected a Boolean or an explicit scalar comparison"
+            )
         return test
+
+    def short_circuit(self, node, test, rest, stop):
+        """Only evaluate the suffix when the first predicate is not decisive."""
+        if isinstance(test, bool):
+            return stop if test == stop else rest()
+        ops, _, value = self.capture(self.env, rest)
+        if stop:
+            return self.merge(node, test, [], ops, [(True, value)])[0]
+        return self.merge(node, test, ops, [], [(value, False)])[0]
+
+    def visit_BoolOp(self, node):
+        stop = isinstance(node.op, ast.Or)
+
+        def term(i):
+            test = self.condition(node.values[i], logical=True)
+            if i + 1 == len(node.values):
+                return test
+            return self.short_circuit(node, test, lambda: term(i + 1), stop)
+
+        return term(0)
 
     def capture(self, env, run):
         """Compile a region with isolated bindings but globally unique SSA names."""
@@ -413,6 +479,13 @@ class _Frontend(ast.NodeVisitor):
 
         left, right, results = [], [], []
         for a, b in pairs:
+            if self.is_boolean(a) or self.is_boolean(b):
+                if not (self.is_boolean(a) and self.is_boolean(b)):
+                    raise self.error(
+                        node, "cannot merge Boolean and non-Boolean branches"
+                    )
+                a = self.boolean_value(node, a, yes)
+                b = self.boolean_value(node, b, no)
             if type(a) in (int, float) and isinstance(b, Value):
                 a = literal(yes, a, b)
             if type(b) in (int, float) and isinstance(a, Value):
@@ -436,7 +509,7 @@ class _Frontend(ast.NodeVisitor):
 
     def visit_If(self, node):
         test = self.condition(node.test)
-        if not isinstance(test, Comparison):
+        if not isinstance(test, (Comparison, Value)):
             return self.block(node.body if test else node.orelse)
         yes, then_env, a = self.capture(self.env, lambda: self.block(node.body))
         no, else_env, b = self.capture(self.env, lambda: self.block(node.orelse))
@@ -460,7 +533,7 @@ class _Frontend(ast.NodeVisitor):
 
     def visit_IfExp(self, node):
         test = self.condition(node.test)
-        if not isinstance(test, Comparison):
+        if not isinstance(test, (Comparison, Value)):
             return self.visit(node.body if test else node.orelse)
         yes, _, a = self.capture(self.env, lambda: self.visit(node.body))
         no, _, b = self.capture(self.env, lambda: self.visit(node.orelse))
@@ -542,9 +615,6 @@ class _Frontend(ast.NodeVisitor):
             if name in names and name not in env:
                 if isinstance(value, Value):
                     outputs.append(name)
-                elif isinstance(value, Comparison):
-                    # The predicate may reference an iteration-local SSA value.
-                    return False
                 else:
                     constants[name] = value
         body = Region(tuple(ops), tuple(end[k] for k in outputs))
@@ -558,20 +628,30 @@ class _Frontend(ast.NodeVisitor):
 
     def visit_Return(self, node):
         value = self.visit(node.value) if node.value else None
+        if self.is_boolean(value):
+            return self.boolean_value(node.value, value, self.ops)
         # A numeric literal can take its format from the opposite return.
         if not isinstance(value, Value) and type(value) not in (int, float):
-            raise self.error(node, "expected an APyFixed or APyFloat return value")
+            raise self.error(
+                node, "expected an APyFixed, APyFloat or bool return value"
+            )
         return value
 
     def visit_Assign(self, node):
         if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
             raise self.error(node, "expected one local assignment target")
-        self.env[node.targets[0].id] = self.visit(node.value)
+        self.assign(node.targets[0].id, node.value)
 
     def visit_AnnAssign(self, node):
         if not isinstance(node.target, ast.Name) or node.value is None:
             raise self.error(node, "expected an initialized local variable")
-        self.env[node.target.id] = self.visit(node.value)
+        self.assign(node.target.id, node.value)
+
+    def assign(self, name, expr):
+        value = self.visit(expr)
+        if isinstance(value, Comparison):
+            value = self.boolean_value(expr, value, self.ops)
+        self.env[name] = value
 
     def visit_AugAssign(self, node):
         if not isinstance(node.target, ast.Name) or isinstance(
@@ -632,7 +712,7 @@ class _Frontend(ast.NodeVisitor):
         base = self.visit(node.value)
         if base is sys.modules[__package__] and node.attr == "range":
             return hls_range
-        if isinstance(base, Value):
+        if isinstance(base, Value) and not self.is_boolean(base):
             fields = (
                 ("exp_bits", "man_bits", "bias")
                 if isinstance(base.format, FloatFormat)
@@ -660,10 +740,18 @@ class _Frontend(ast.NodeVisitor):
         raise self.error(node, f"unsupported attribute: {node.attr}")
 
     def visit_UnaryOp(self, node):
+        if isinstance(node.op, ast.Not):
+            value = self.condition(node.operand, logical=True)
+            if isinstance(value, bool):
+                return not value
+            operand = self.boolean_value(node.operand, value, self.ops)
+            return self.emit(node, "not", (operand,), False)
         opcode = {ast.USub: "neg", ast.UAdd: "pos"}.get(type(node.op))
         if not opcode:
             raise self.error(node, "unsupported unary operator")
         value = self.visit(node.operand)
+        if self.is_boolean(value):
+            raise self.error(node, "Boolean arithmetic is not supported")
         if isinstance(value, Value):
             proto = ARITHMETIC[opcode](value.format.from_bits(0))
             if isinstance(value.format, FloatFormat):
@@ -677,6 +765,8 @@ class _Frontend(ast.NodeVisitor):
         return self.binary(node, self.visit(node.left), self.visit(node.right))
 
     def binary(self, node, left, right):
+        if self.is_boolean(left) or self.is_boolean(right):
+            raise self.error(node, "Boolean arithmetic is not supported")
         opcode = _BINARY.get(type(node.op))
         if type(left) in (int, float) and type(right) in (int, float):
             fn = _STATIC.get(type(node.op)) or ARITHMETIC.get(opcode)
@@ -738,7 +828,7 @@ class _Frontend(ast.NodeVisitor):
         if any(isinstance(v, (Value, Comparison)) for v in (*args, *kwargs.values())):
             raise self.error(node, "constructor and cast arguments must be static")
         if cast:
-            if not isinstance(callee, Value):
+            if not isinstance(callee, Value) or self.is_boolean(callee):
                 raise self.error(node, "a cast requires an APyFixed or APyFloat value")
             if node.func.attr in _FLOAT_CASTS:
                 if not isinstance(callee.format, FloatFormat):

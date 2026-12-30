@@ -116,6 +116,9 @@ def test_c_simulation(tmp_path):
     def magnitude(x):
         return -x if x < 0 else x
 
+    def enabled(x, y, flag):
+        return (flag and -1 <= x < y) or (not flag and x == y)
+
     modes = [
         Q.TRN,
         Q.TRN_ZERO,
@@ -137,6 +140,10 @@ def test_c_simulation(tmp_path):
     calls.append("std::cout << feedback(x, y).slc<3>(0).to_uint() % 8 << ' ';")
     source.append(hls.compile(magnitude, inputs={"x": x}).export_cpp())
     calls.append("std::cout << magnitude(x).slc<5>(0).to_uint() << ' ';")
+    source.append(
+        hls.compile(enabled, inputs={"x": x, "y": y, "flag": True}).export_cpp()
+    )
+    calls.append("std::cout << enabled(x, y, i % 2) << ' ';")
     for q, o in product(modes, (OverflowMode.WRAP, OverflowMode.SAT)):
         kernel = hls.compile(
             datapath, inputs={"v0": x, "y": y}, quantization=q, overflow=o
@@ -165,6 +172,7 @@ def test_c_simulation(tmp_path):
         args = x.from_bits(i), y.from_bits(j)
         expected.append(feedback(*args).to_bits())
         expected.append(magnitude(args[0]).cast(3, 2).to_bits())
+        expected.append(int(enabled(*args, bool(i % 2))))
         for q, o in product(modes, (OverflowMode.WRAP, OverflowMode.SAT)):
             with APyFixedCastContext(q, o):
                 expected.append(datapath(*args).to_bits())

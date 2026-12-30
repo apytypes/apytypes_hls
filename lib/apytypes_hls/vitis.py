@@ -3,7 +3,15 @@
 from apytypes import QuantizationMode
 
 from ._c_common import emit_block, temporary_prefix
-from .ir import CompileError, FixedFormat, FloatFormat, Format, Kernel, Operation
+from .ir import (
+    BoolFormat,
+    CompileError,
+    FixedFormat,
+    FloatFormat,
+    Format,
+    Kernel,
+    Operation,
+)
 
 _BINARY = {"mul": "*", "add": "+", "sub": "-"}
 _FLOAT_BINARY = {"fmul": "*", "fadd": "+", "fsub": "-", "fdiv": "/"}
@@ -27,6 +35,8 @@ _OVERFLOW = {"WRAP": "AP_WRAP", "SAT": "AP_SAT"}
 
 
 def _type(fmt: Format, *modes: str) -> str:
+    if isinstance(fmt, BoolFormat):
+        return "bool"
     if isinstance(fmt, FloatFormat):
         return f"ap_float<{fmt.bits}, {fmt.exp_bits}>"
     params = ", ".join((str(fmt.bits), str(fmt.int_bits), *modes))

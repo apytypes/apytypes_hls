@@ -5,7 +5,7 @@ import math
 from apytypes import QuantizationMode
 
 from ._c_common import emit_block, temporary_prefix
-from .ir import CompileError, FloatFormat, Kernel, Operation
+from .ir import BoolFormat, CompileError, FloatFormat, Kernel, Operation
 
 _BINARY = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
 
@@ -18,16 +18,15 @@ def _literal(op: Operation, ctype: str) -> str:
     return repr(value) + ("f" if ctype == "float" else "")
 
 
-def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
+def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]:
     """Return C source together with the required synthesis options."""
     prefix = temporary_prefix(kernel, reserved={"main"})
-    fmt = kernel.output.format
-    if not isinstance(fmt, FloatFormat):
-        raise CompileError(f"{target}: mixed fixed-point and floating-point kernel")
     # A TrueFloat specification applies to the whole function, including ports.
     # A wider result type must not silently widen an earlier product.
     rounding = None
     for op in kernel.scalar_operations():
+        if isinstance(op.result.format, BoolFormat):
+            continue
         if op.result.format != fmt or any(v.format != fmt for v in op.operands):
             raise CompileError(
                 f"{target}: floating-point export requires one format throughout the kernel",
@@ -42,7 +41,9 @@ def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
                     "TrueFloat requires one rounding mode per function", op.location
                 )
             rounding = mode
-    if any(v.format != fmt for v in kernel.inputs):
+    if any(
+        v.format != fmt and not isinstance(v.format, BoolFormat) for v in kernel.inputs
+    ):
         raise CompileError(f"{target}: floating-point ports must all have format {fmt}")
 
     single = fmt == FloatFormat(8, 23)
@@ -63,14 +64,18 @@ def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
             )
         comment = "/* Dynamatic: verify subnormals and special values against the selected IP. */"
 
-    params = ", ".join(f"{ctype} {v.name}" for v in kernel.inputs) or "void"
+    def port(v):
+        return "bool" if isinstance(v.format, BoolFormat) else ctype
+
+    params = ", ".join(f"{port(v)} {v.name}" for v in kernel.inputs) or "void"
     lines = [
         comment,
+        "#include <stdbool.h>",
         "#pragma STDC FP_CONTRACT OFF",
         "#ifdef __cplusplus",
         'extern "C"',
         "#endif",
-        f"{ctype} {kernel.name}({params}) {{",
+        f"{port(kernel.output)} {kernel.name}({params}) {{",
     ]
     names = {v: v.name for v in kernel.inputs}
 

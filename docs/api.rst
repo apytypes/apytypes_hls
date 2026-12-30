@@ -4,9 +4,9 @@ Python API
 .. currentmodule:: apytypes_hls
 
 Import the public API with ``import apytypes_hls as hls``. Pass
-:class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat` samples to
-:func:`compile`, or describe the same bit layouts with :class:`FixedFormat`
-or :class:`FloatFormat`. The resulting :class:`Kernel` records scalar
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat` or Boolean samples to
+:func:`compile`, or describe the same bit layouts with :class:`FixedFormat`,
+:class:`FloatFormat` or :class:`BoolFormat`. The resulting :class:`Kernel` records scalar
 operations and structured control flow.
 
 Compilation
@@ -18,6 +18,8 @@ Compilation
 
 Input formats
 -------------
+
+.. autoclass:: BoolFormat
 
 .. autoclass:: FixedFormat
    :members:

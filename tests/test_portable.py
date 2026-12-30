@@ -153,6 +153,18 @@ def _vectors():
     def select(x, y):
         return x if x < y else y
 
+    def enabled(x, flag):
+        return (flag and -1 <= x < 1) or (not flag and x != 0)
+
+    fmt = F(2, 2)
+    yield (
+        hls.compile(enabled, inputs={"x": fmt, "flag": True}),
+        [
+            ((i, j), int(enabled(fmt.from_bits(i), bool(j))))
+            for i, j in product(range(16), range(2))
+        ],
+    )
+
     a, b = F(4, 0), F(1, 3)
     yield (
         hls.compile(select, inputs={"x": a, "y": b}),

@@ -3,7 +3,7 @@
 from apytypes import QuantizationMode
 
 from ._c_common import emit_block, temporary_prefix
-from .ir import CompileError, FloatFormat, Kernel, Operation
+from .ir import BoolFormat, CompileError, FloatFormat, Kernel, Operation
 
 
 def _uint(bits: int) -> str:
@@ -210,22 +210,25 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     bitint = target == "dynamatic" and widest <= 32 and not force_c99
     ctype = _bitint if bitint else _uint
     emitter = _BitIntEmitter(32) if bitint else _Emitter(32 if widest <= 32 else 64)
-    params = (
-        ", ".join(f"{ctype(v.format.bits)} {v.name}" for v in kernel.inputs) or "void"
-    )
+
+    def port(fmt):
+        return "bool" if isinstance(fmt, BoolFormat) else ctype(fmt.bits)
+
+    params = ", ".join(f"{port(v.format)} {v.name}" for v in kernel.inputs) or "void"
     out = kernel.output.format
     lines = [
         f"/* {target}: {kernel.name}.c; ports contain raw two's-complement bits. */",
         "#include <stdint.h>",
+        "#include <stdbool.h>",
         "",
         "#ifdef __cplusplus",
         'extern "C"',
         "#endif",
-        f"{ctype(out.bits)} {kernel.name}({params}) {{",
+        f"{port(out)} {kernel.name}({params}) {{",
     ]
     names = {}
     for i, v in enumerate(kernel.inputs):
-        if bitint:
+        if bitint or isinstance(v.format, BoolFormat):
             names[v] = v.name
             continue
         raw = f"({_uint(emitter.word)}){v.name}"
@@ -251,6 +254,6 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         emitter.compare,
     )
     result = names[kernel.output]
-    if not bitint and out.bits < emitter.word:
+    if not isinstance(out, BoolFormat) and not bitint and out.bits < emitter.word:
         result += f" & {_hex((1 << out.bits) - 1)}"
     return "\n".join([*lines, *emitter.lines, f"    return {result};", "}", ""])
