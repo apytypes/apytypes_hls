@@ -29,7 +29,7 @@ jobs:
 
       - name: Cache the Bambu download
         if: matrix.target == 'bambu'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/bambu.AppImage
           key: bambu-2024.10-linux-x86_64
@@ -37,6 +37,9 @@ jobs:
         if: matrix.target == 'bambu'
         working-directory: ${{ runner.temp }}
         run: |
+          # Bambu's bundled Clang targets 32-bit C by default.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib
           if [ ! -f bambu.AppImage ]; then
             curl --fail --location --retry 3 -o bambu.AppImage \
               https://release.bambuhls.eu/bambu-2024.10.AppImage
@@ -46,7 +49,14 @@ jobs:
           # Extract rather than requiring FUSE on the runner.
           ./bambu.AppImage --appimage-extract > /dev/null
           mkdir -p bin
-          ln -s "$PWD/squashfs-root/AppRun" bin/bambu
+          # The bundled tool selector needs the AppImage runtime environment.
+          cat > bin/bambu <<'EOF'
+          #!/bin/sh
+          export APPDIR="$RUNNER_TEMP/squashfs-root" ARGV0=bambu OWD="$PWD"
+          export APPIMAGE="$RUNNER_TEMP/bambu.AppImage"
+          exec "$APPDIR/AppRun" "$@"
+          EOF
+          chmod +x bin/bambu
           echo "$PWD/bin" >> "$GITHUB_PATH"
 
       - name: Check out Dynamatic
@@ -60,7 +70,7 @@ jobs:
           persist-credentials: false
       - name: Cache compiled Dynamatic objects
         if: matrix.target == 'dynamatic'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ccache
           key: dynamatic-ubuntu-24.04-${{ steps.dynamatic.outputs.commit }}

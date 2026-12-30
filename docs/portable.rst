@@ -37,7 +37,8 @@ directory to generate RTL:
 
 * For `Bambu <https://docs.bambuhls.eu/d8/da6/bambu_overview.html>`_,
   put ``bambu`` on your path. The script selects the top function with
-  ``--top-fname``.
+  ``--top-fname``. On Ubuntu 24.04, install ``gcc-multilib`` for the
+  32-bit headers used by Bambu 2024.10's bundled compiler.
 * For `Dynamatic <https://epfl-lap.github.io/dynamatic/UserGuide/CommandReference.html>`_,
   set ``DYNAMATIC_DIR`` to the absolute path of the built repository containing
   ``bin/dynamatic``. Use a project path without spaces. The script sets the
