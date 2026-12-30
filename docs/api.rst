@@ -3,9 +3,11 @@ Python API
 
 .. currentmodule:: apytypes_hls
 
-Import the public API with ``import apytypes_hls as hls``. A scalar is an
-APyTypes ``APyFixed`` or ``APyFloat`` value. Its format describes the bit
-layout independently of the stored value.
+Import the public API with ``import apytypes_hls as hls``. Pass
+:class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat` samples to
+:func:`compile`, or describe the same bit layouts with :class:`FixedFormat`
+or :class:`FloatFormat`. The resulting :class:`Kernel` records each
+:class:`Operation` and its result :class:`Value`.
 
 Compilation
 -----------

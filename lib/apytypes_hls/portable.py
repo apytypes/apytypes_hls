@@ -1,16 +1,9 @@
-"""Bit-exact fixed-point C for the Bambu and Dynamatic frontends.
-
-Every temporary is a sign-extended two's-complement word in an *unsigned*
-carrier. Modular arithmetic is defined in C even at the 64-bit boundary.
-Only casts discard information; shifts in the source just move the point.
-"""
+"""Fixed-point C with portable unsigned words or exact-width Clang integers."""
 
 from apytypes import QuantizationMode
 
 from ._c_common import temporary_prefix
 from .ir import CompileError, FloatFormat, Kernel, Operation
-
-_TARGETS = ("bambu", "dynamatic")
 
 
 def _uint(bits: int) -> str:
@@ -39,9 +32,9 @@ class _Emitter:
         self.word = word
         self.lines: list[str] = []
 
-    def let(self, name: str, expr: str, comment: str = "") -> str:
+    def let(self, name: str, expr: str, comment: str = "", *, ctype: str = "") -> str:
         suffix = f"  /* {comment} */" if comment else ""
-        self.lines.append(f"    {_uint(self.word)} {name} = {expr};{suffix}")
+        self.lines.append(f"    {ctype or _uint(self.word)} {name} = {expr};{suffix}")
         return name
 
     def round(self, name: str, x: str, drop: int, mode: str) -> str:
@@ -149,10 +142,36 @@ class _Emitter:
         raise CompileError(f"unsupported C operation: {op.opcode}", op.location)
 
 
-def emit_c(kernel: Kernel, target: str) -> str:
-    if target not in _TARGETS:
-        raise ValueError(f"unsupported C target: {target}")
-    prefix = temporary_prefix(kernel, reserved={"main", "uint32_t", "uint64_t"})
+def _bitint(bits: int) -> str:
+    return f"unsigned _BitInt({bits})"
+
+
+class _BitIntEmitter(_Emitter):
+    def expression(self, op: Operation, name: str, args: list[str]) -> str:
+        if op.opcode == "const":
+            return _hex(op.immediate)
+        if op.opcode in ("pos", "shl", "shr"):
+            return args[0]
+        # _BitInt does not promote like int. Sign-extend *before* arithmetic,
+        # including one-bit operands for which signed _BitInt(1) is invalid.
+        if op.opcode == "cast":
+            raw = f"(uint32_t){args[0]}"
+            signed = _extend(raw, op.operands[0].format.bits, self.word)
+            return self.cast(op, name, self.let(name + "_src", signed))
+        dst = _bitint(op.result.format.bits)
+        widened = [
+            f"({dst})({_extend(arg, v.format.bits, self.word)})"
+            for arg, v in zip(args, op.operands)
+        ]
+        if op.opcode == "neg":
+            return f"-{widened[0]}"
+        return super().expression(op, name, widened)
+
+
+def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
+    prefix = temporary_prefix(
+        kernel, reserved={"main", "uint32_t", "uint64_t", "_BitInt"}
+    )
     widest = 0
     for value, loc in [
         *((v, None) for v in kernel.inputs),
@@ -168,9 +187,11 @@ def emit_c(kernel: Kernel, target: str) -> str:
                 loc,
             )
         widest = max(widest, value.format.bits)
-    emitter = _Emitter(32 if widest <= 32 else 64)
+    bitint = target == "dynamatic" and widest <= 32 and not force_c99
+    ctype = _bitint if bitint else _uint
+    emitter = _BitIntEmitter(32) if bitint else _Emitter(32 if widest <= 32 else 64)
     params = (
-        ", ".join(f"{_uint(v.format.bits)} {v.name}" for v in kernel.inputs) or "void"
+        ", ".join(f"{ctype(v.format.bits)} {v.name}" for v in kernel.inputs) or "void"
     )
     out = kernel.output.format
     lines = [
@@ -180,41 +201,26 @@ def emit_c(kernel: Kernel, target: str) -> str:
         "#ifdef __cplusplus",
         'extern "C"',
         "#endif",
-        f"{_uint(out.bits)} {kernel.name}({params}) {{",
+        f"{ctype(out.bits)} {kernel.name}({params}) {{",
     ]
     names = {}
     for i, v in enumerate(kernel.inputs):
+        if bitint:
+            names[v] = v.name
+            continue
         raw = f"({_uint(emitter.word)}){v.name}"
         expr = _extend(raw, v.format.bits, emitter.word)
         names[v] = emitter.let(f"{prefix}in{i}", expr, f"{v.name}: {v.format}")
     for op in kernel.operations:
         name = prefix + op.result.name
         expr = emitter.expression(op, name, [names[v] for v in op.operands])
-        names[op.result] = emitter.let(name, expr, f"{op.label()} : {op.result.format}")
+        names[op.result] = emitter.let(
+            name,
+            expr,
+            f"{op.label()} : {op.result.format}",
+            ctype=_bitint(op.result.format.bits) if bitint else "",
+        )
     result = names[kernel.output]
-    if out.bits < emitter.word:
+    if not bitint and out.bits < emitter.word:
         result += f" & {_hex((1 << out.bits) - 1)}"
     return "\n".join([*lines, *emitter.lines, f"    return {result};", "}", ""])
-
-
-def emit_project(kernel: Kernel, target: str) -> dict[str, str]:
-    """Provide each frontend's source naming convention and RTL invocation."""
-    source = emit_c(kernel, target)
-    filename = f"{kernel.name}.c"
-    script = '#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
-    if target == "bambu":
-        script += f"exec bambu {filename} --top-fname={kernel.name}\n"
-    else:
-        script += f"""\
-: "${{DYNAMATIC_DIR:?Set DYNAMATIC_DIR to the Dynamatic installation root}}"
-project=$(pwd)
-cd "$DYNAMATIC_DIR"
-cat > "$project/run.dyn" <<EOF
-set-src $project/{filename}
-compile
-write-hdl
-exit
-EOF
-exec ./bin/dynamatic --run "$project/run.dyn" --exit-on-failure
-"""
-    return {filename: source, "run.sh": script}

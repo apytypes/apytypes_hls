@@ -38,10 +38,12 @@ jobs:
           python examples/filter_step.py
           python examples/mixed_precision.py
           python examples/open_source.py
-      - name: Check C HLS launchers and C++ compatibility
+      - name: Check HLS launchers and Dynamatic C source
         if: runner.os == 'Linux'
         run: |
           for target in bambu dynamatic; do
             sh -n "build/hls/$target/run.sh"
-            g++ -x c++ -std=c++14 -pedantic-errors -fsyntax-only "build/hls/$target/filter_step.c"
+            sh -n "build/hls/$target-float/run.sh"
+            clang -std=c99 -fsyntax-only "build/hls/$target-float/multiply_add.c"
           done
+          clang -std=c2x -fsyntax-only build/hls/dynamatic/filter_step.c

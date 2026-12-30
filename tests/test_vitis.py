@@ -26,7 +26,7 @@ def test_expression_types_and_wiring():
         datapath, inputs={"x": hls.FixedFormat(2, 2), "y": hls.FixedFormat(2, 1)}
     )
     cpp = kernel.export_cpp(target="vitis")
-    assert kernel.export_cpp(allow_flush_to_zero=True) == cpp
+    assert kernel.export_cpp("vitis", allow_flush_to_zero=True) == cpp
     assert "ap_fixed<3, 2> datapath(ap_fixed<4, 2> x, ap_fixed<3, 2> y)" in cpp
     assert "ap_fixed<4, 3> v0;" in cpp
     assert "v0.range() = x.range();" in cpp
@@ -44,7 +44,7 @@ def test_unsupported_policy():
 
     kernel = hls.compile(jam, inputs={"x": hls.FixedFormat(2, 2)})
     with pytest.raises(hls.CompileError, match="JAM") as exc:
-        kernel.export_cpp()
+        kernel.export_cpp("vitis")
     assert exc.value.location == kernel.operations[0].location
 
 
@@ -52,7 +52,9 @@ def test_temporary_names_do_not_shadow_inputs():
     def double_it(v0):
         return v0 + v0
 
-    cpp = hls.compile(double_it, inputs={"v0": hls.FixedFormat(1, 1)}).export_cpp()
+    cpp = hls.compile(double_it, inputs={"v0": hls.FixedFormat(1, 1)}).export_cpp(
+        "vitis"
+    )
     assert "vv0 = v0 + v0" in cpp
 
 
@@ -182,7 +184,7 @@ def test_c_simulation(tmp_path):
                 datapath, inputs={"x": x_fmt, "y": y_fmt}, quantization=q, overflow=o
             )
             name = f"test_{q.name}_{o.name}"
-            source.append(kernel.export_cpp().replace("datapath(", f"{name}("))
+            source.append(kernel.export_cpp("vitis").replace("datapath(", f"{name}("))
             calls.append(f"""
                 static_assert(decltype({name}(x, y))::width == 3, "width");
                 static_assert(decltype({name}(x, y))::iwidth == 2, "integer width");

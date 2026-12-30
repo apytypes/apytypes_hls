@@ -27,7 +27,14 @@ jobs:
           ref: 200a9aecaadf471592558540dc5a88256cbf880f
           path: xilinx-ap-types
           persist-credentials: false
+      - name: Check out Algorithmic C simulation headers
+        uses: actions/checkout@v6
+        with:
+          repository: hlslibs/ac_types
+          path: ac-types
+          persist-credentials: false
       - name: Compare generated C++ with APyTypes
         env:
           AP_FIXED_INCLUDE: ${{ github.workspace }}/xilinx-ap-types/include
-        run: python -m pytest -v tests/test_vitis.py::test_c_simulation
+          AC_FIXED_INCLUDE: ${{ github.workspace }}/ac-types/include
+        run: python -m pytest -v tests/test_vitis.py::test_c_simulation tests/test_ac_fixed.py::test_c_simulation

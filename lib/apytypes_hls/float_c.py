@@ -1,0 +1,90 @@
+"""C arithmetic for Bambu TrueFloat and Dynamatic's native floating-point IP."""
+
+import math
+
+from apytypes import QuantizationMode
+
+from ._c_common import temporary_prefix
+from .ir import CompileError, FloatFormat, Kernel, Operation
+
+_BINARY = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
+
+
+def _literal(op: Operation, ctype: str) -> str:
+    fmt = op.result.format
+    value = float(fmt.from_bits(op.immediate))
+    if not math.isfinite(value) or fmt.from_float(value).to_bits() != op.immediate:
+        raise CompileError("floating-point constant not exact in C source", op.location)
+    return repr(value) + ("f" if ctype == "float" else "")
+
+
+def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
+    """Return C source together with the required synthesis options."""
+    prefix = temporary_prefix(kernel, reserved={"main"})
+    fmt = kernel.output.format
+    if not isinstance(fmt, FloatFormat):
+        raise CompileError(f"{target}: mixed fixed-point and floating-point kernel")
+    # A TrueFloat specification applies to the whole function, including ports.
+    # A wider result type must not silently widen an earlier product.
+    rounding = None
+    for op in kernel.operations:
+        if op.result.format != fmt or any(v.format != fmt for v in op.operands):
+            raise CompileError(
+                f"{target}: floating-point export requires one format throughout the kernel",
+                op.location,
+            )
+        if op.quantization is not None:
+            mode = QuantizationMode(op.quantization.value).name
+            if mode != "TIES_EVEN" and not (target == "bambu" and mode == "TO_ZERO"):
+                raise CompileError(f"unsupported {target} {op.label()}", op.location)
+            if rounding is not None and mode != rounding:
+                raise CompileError(
+                    "TrueFloat requires one rounding mode per function", op.location
+                )
+            rounding = mode
+    if any(v.format != fmt for v in kernel.inputs):
+        raise CompileError(f"{target}: floating-point ports must all have format {fmt}")
+
+    single = fmt == FloatFormat(8, 23)
+    ctype = "float" if single else "double"
+    options = ""
+    if target == "bambu":
+        if fmt.bits > 64 or fmt.exp_bits < 2 or fmt.man_bits < 1:
+            raise CompileError(f"unsupported TrueFloat widths: {fmt}")
+        rnd = "t" if rounding == "TO_ZERO" else "n"
+        # Bambu adds a signed offset; APyTypes subtracts a positive bias.
+        spec = f"e{fmt.exp_bits}m{fmt.man_bits}b{-fmt.bias}{rnd}ihs"
+        options = f"'--fp-format=@*{spec}' --fp-format-interface --fp-subnormal"
+        comment = f"/* Bambu TrueFloat requires {options}. Host C uses {ctype}. */"
+    else:
+        if not single and fmt != FloatFormat(11, 52):
+            raise CompileError(
+                f"Dynamatic requires binary32 or binary64 floating-point ports, got {fmt}"
+            )
+        comment = "/* Dynamatic: verify subnormals and special values against the selected IP. */"
+
+    params = ", ".join(f"{ctype} {v.name}" for v in kernel.inputs) or "void"
+    lines = [
+        comment,
+        "#pragma STDC FP_CONTRACT OFF",
+        "#ifdef __cplusplus",
+        'extern "C"',
+        "#endif",
+        f"{ctype} {kernel.name}({params}) {{",
+    ]
+    names = {v: v.name for v in kernel.inputs}
+    for op in kernel.operations:
+        args = [names[v] for v in op.operands]
+        name = names[op.result] = prefix + op.result.name
+        if op.opcode == "const":
+            expr = _literal(op, ctype)
+        elif op.opcode in _BINARY:
+            expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
+        elif op.opcode in ("fpos", "fcast", "fneg"):
+            expr = ("-" if op.opcode == "fneg" else "") + args[0]
+        else:
+            raise CompileError(
+                f"unsupported {target} operation: {op.opcode}", op.location
+            )
+        lines.append(f"    {ctype} {name} = {expr};")
+    return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""]), options

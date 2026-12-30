@@ -18,7 +18,15 @@ from apytypes import (
 
 @dataclass(frozen=True)
 class SourceLocation:
-    """Source filename and one-based line and column of an expression."""
+    """Identify an expression in the original Python source.
+
+    Parameters
+    ----------
+    filename : str
+        Source file path.
+    line, column : int
+        One-based position of the expression.
+    """
 
     filename: str
     line: int
@@ -29,7 +37,15 @@ class SourceLocation:
 
 
 class CompileError(ValueError):
-    """Compilation or export failed. ``location`` is None if no source is known."""
+    """Report a compilation or export failure.
+
+    Parameters
+    ----------
+    message : str
+        Explanation of the failure.
+    location : SourceLocation, optional
+        Offending expression, or None when no source location is known.
+    """
 
     def __init__(self, message: str, location: SourceLocation | None = None):
         self.location = location
@@ -38,7 +54,15 @@ class CompileError(ValueError):
 
 @dataclass(frozen=True)
 class FixedFormat:
-    """Signed Q(I,F); the integer width includes the sign bit."""
+    """Describe a signed fixed-point number.
+
+    Parameters
+    ----------
+    int_bits : int
+        Integer width including the sign bit.
+    frac_bits : int
+        Fractional width. The sum of both widths must be positive.
+    """
 
     int_bits: int
     frac_bits: int
@@ -51,7 +75,18 @@ class FixedFormat:
 
     @classmethod
     def of(cls, value: APyFixed) -> FixedFormat:
-        """Read the binary point and width from a fixed-point scalar."""
+        """Read the format of a scalar.
+
+        Parameters
+        ----------
+        value : APyFixed
+            Scalar to inspect.
+
+        Returns
+        -------
+        FixedFormat
+            Format independent of the stored value.
+        """
         return cls(value.int_bits, value.frac_bits)
 
     @property
@@ -60,11 +95,33 @@ class FixedFormat:
         return self.int_bits + self.frac_bits
 
     def from_bits(self, raw: int) -> APyFixed:
-        """Interpret a raw bit pattern in this format."""
+        """Interpret a raw bit pattern in this format.
+
+        Parameters
+        ----------
+        raw : int
+            Packed bits of the scalar.
+
+        Returns
+        -------
+        APyFixed
+            Value with the supplied encoding.
+        """
         return APyFixed(raw, int_bits=self.int_bits, frac_bits=self.frac_bits)
 
     def from_float(self, number: int | float) -> APyFixed:
-        """Convert a numeric value to this format using APyFixed.from_float."""
+        """Convert a number to this format.
+
+        Parameters
+        ----------
+        number : int or float
+            Numeric value rather than a raw bit pattern.
+
+        Returns
+        -------
+        APyFixed
+            Value converted by ``APyFixed.from_float``.
+        """
         return APyFixed.from_float(number, self.int_bits, self.frac_bits)
 
     def __str__(self) -> str:
@@ -73,9 +130,16 @@ class FixedFormat:
 
 @dataclass(frozen=True)
 class FloatFormat:
-    """Floating point with a sign bit, stored exponent and stored mantissa.
+    """Describe a floating-point number with one sign bit.
 
-    An omitted bias is resolved to ``2**(exp_bits - 1) - 1`` at construction.
+    Parameters
+    ----------
+    exp_bits : int
+        Number of stored exponent bits.
+    man_bits : int
+        Number of stored mantissa bits, excluding the implicit leading bit.
+    bias : int, optional
+        Exponent bias. Defaults to ``2**(exp_bits - 1) - 1``.
     """
 
     exp_bits: int
@@ -97,7 +161,18 @@ class FloatFormat:
 
     @classmethod
     def of(cls, value: APyFloat) -> FloatFormat:
-        """Read the exponent width, mantissa width and bias from a scalar."""
+        """Read the format of a scalar.
+
+        Parameters
+        ----------
+        value : APyFloat
+            Scalar to inspect.
+
+        Returns
+        -------
+        FloatFormat
+            Format independent of the stored value.
+        """
         return cls(value.exp_bits, value.man_bits, value.bias)
 
     @property
@@ -106,11 +181,33 @@ class FloatFormat:
         return 1 + self.exp_bits + self.man_bits
 
     def from_bits(self, raw: int) -> APyFloat:
-        """Interpret a raw bit pattern in this format, including special values."""
+        """Interpret a raw bit pattern in this format.
+
+        Parameters
+        ----------
+        raw : int
+            Packed bits of the scalar.
+
+        Returns
+        -------
+        APyFloat
+            Value with the supplied encoding.
+        """
         return APyFloat.from_bits(raw, self.exp_bits, self.man_bits, self.bias)
 
     def from_float(self, number: int | float) -> APyFloat:
-        """Convert a numeric value to this format using ties-to-even rounding."""
+        """Convert a number to this format.
+
+        Parameters
+        ----------
+        number : int or float
+            Numeric value rather than a raw bit pattern.
+
+        Returns
+        -------
+        APyFloat
+            Value rounded to nearest with ties to even.
+        """
         return APyFloat.from_float(number, self.exp_bits, self.man_bits, self.bias)
 
     def __str__(self) -> str:
@@ -129,7 +226,15 @@ def scalar_format(value: Scalar) -> Format:
 
 @dataclass(frozen=True)
 class Value:
-    """A named input or operation result and its scalar format."""
+    """Name a kernel input or operation result.
+
+    Parameters
+    ----------
+    name : str
+        Unique identifier within the kernel.
+    format : FixedFormat or FloatFormat
+        Numerical representation of the value.
+    """
 
     name: str
     format: Format
@@ -160,11 +265,24 @@ def float_binary(
 
 @dataclass(frozen=True)
 class Operation:
-    """One instruction with ordered operands, a typed result and a source location.
+    """Describe one typed instruction.
 
-    ``immediate`` holds the raw bits of a constant or a signed shift distance.
-    ``quantization`` and ``overflow`` record the effective modes where applicable.
-    Unused fields are None.
+    Parameters
+    ----------
+    opcode : str
+        Operation name, such as ``mul`` or ``fcast``.
+    operands : tuple of Value
+        Inputs in evaluation order.
+    result : Value
+        Named result with its inferred format.
+    location : SourceLocation
+        Expression that produced this instruction.
+    immediate : int, optional
+        Raw constant bits or a signed shift distance.
+    quantization : QuantizationMode, optional
+        Effective rounding mode for arithmetic or conversion.
+    overflow : OverflowMode, optional
+        Effective overflow policy for a fixed-point cast.
     """
 
     opcode: str
@@ -176,7 +294,13 @@ class Operation:
     overflow: OverflowMode | None = None
 
     def label(self) -> str:
-        """Return the opcode and its modes or immediate for display."""
+        """Format the opcode, modes and immediate for display.
+
+        Returns
+        -------
+        str
+            Instruction label used in the IR and graph.
+        """
         if self.opcode == "cast":
             return f"cast {{quant={self.quantization.name}, overflow={self.overflow.name}}}"
         if self.quantization is not None:
@@ -186,7 +310,18 @@ class Operation:
         return self.opcode
 
     def evaluate(self, *args: Scalar) -> Scalar:
-        """Apply this instruction to scalar values in operand order."""
+        """Apply this instruction in operand order.
+
+        Parameters
+        ----------
+        *args : APyFixed or APyFloat
+            One scalar per operand.
+
+        Returns
+        -------
+        APyFixed or APyFloat
+            Result in the inferred format.
+        """
         fmt = self.result.format
         if self.opcode == "const":
             return fmt.from_bits(self.immediate)
@@ -211,10 +346,18 @@ class Operation:
 
 @dataclass(frozen=True)
 class Kernel:
-    """A compiled function with named inputs, ordered operations and one output.
+    """Represent a compiled straight-line function.
 
-    Each operation consumes inputs or earlier results. Use ``output.format``
-    to inspect the return type without evaluating the kernel.
+    Parameters
+    ----------
+    name : str
+        Name of the source function.
+    inputs : tuple of Value
+        Parameters in signature order.
+    operations : tuple of Operation
+        Instructions in evaluation order, each using inputs or earlier results.
+    output : Value
+        Returned value. Inspect ``output.format`` without running the function.
     """
 
     name: str
@@ -232,15 +375,33 @@ class Kernel:
         return "\n".join([*lines, f"  return {self.output}", "}"])
 
     def print_ir(self, *, file: TextIO | None = None) -> None:
-        """Print the typed IR to a text stream (standard output by default)."""
+        """Print the typed intermediate representation.
+
+        Parameters
+        ----------
+        file : writable text stream, optional
+            Destination. Defaults to standard output.
+        """
         print(self, file=file)
 
     def operation_counts(self) -> dict[str, int]:
-        """Count IR operations, not hardware resources."""
+        """Count IR operations, not hardware resources.
+
+        Returns
+        -------
+        collections.Counter
+            Number of instructions for each opcode.
+        """
         return dict(Counter(op.opcode for op in self.operations))
 
     def draw_graph(self) -> str:
-        """Return Graphviz DOT, preserving even repeated operand edges."""
+        """Describe the kernel as a dataflow graph.
+
+        Returns
+        -------
+        str
+            Graphviz DOT source with one edge for each operand occurrence.
+        """
         lines = [f'digraph "{self.name}" {{']
         for v in self.inputs:
             lines.append(f'  "{v}" [shape=box, label="{v} : {v.format}"];')
@@ -252,9 +413,22 @@ class Kernel:
         return "\n".join([*lines, f'  "{self.output}" -> "return";', "}"])
 
     def evaluate(self, **inputs: Scalar) -> Scalar:
-        """Replay the IR on APyTypes scalars using the recorded modes.
+        """Replay the IR using the recorded arithmetic modes.
 
-        :raises ValueError: If input names or formats differ from the kernel's.
+        Parameters
+        ----------
+        **inputs : APyFixed or APyFloat
+            Scalar values keyed by parameter name.
+
+        Returns
+        -------
+        APyFixed or APyFloat
+            Kernel result computed by APyTypes.
+
+        Raises
+        ------
+        ValueError
+            If input names or formats differ from the compiled kernel.
         """
         if inputs.keys() != {v.name for v in self.inputs}:
             raise ValueError("input names do not match the compiled kernel")
@@ -267,38 +441,91 @@ class Kernel:
         return inputs[self.output.name]
 
     def export_cpp(
-        self, target: str = "vitis", *, allow_flush_to_zero: bool = False
+        self, target: str | None = None, *, allow_flush_to_zero: bool = False
     ) -> str:
-        """Return C++ source without invoking a compiler or synthesis tool.
+        """Generate C++ source without invoking a synthesis tool.
 
-        Bambu and Dynamatic use the C++-compatible C source from :meth:`export_c`.
+        Parameters
+        ----------
+        target : str, optional
+            Defaults to ``"ac_fixed"`` for fixed point and ``"vitis"`` for
+            floating point. Use ``"catapult"`` to mark the Algorithmic C top
+            function, or ``"bambu"`` or ``"dynamatic"`` for project source.
+        allow_flush_to_zero : bool, optional
+            Allow Vitis ap_float to flush subnormals. Does not change replay
+            or relax rounding checks.
 
-        :param allow_flush_to_zero: Permit Vitis ``ap_float`` to flush subnormal
-            operands and results to zero. This does not relax rounding checks
-            or change APyTypes replay.
-        :raises ValueError: If the target is not vitis, bambu or dynamatic.
-        :raises CompileError: If the backend cannot represent the kernel.
+        Returns
+        -------
+        str
+            Typed C++ or the selected tool's C++-compatible C source.
+            TrueFloat also requires the flags from :meth:`export_project`.
+
+        Raises
+        ------
+        CompileError
+            If the target cannot represent the kernel.
+        ValueError
+            If the target is unknown.
         """
-        from .vitis import emit_cpp
+        from ._export import emit_cpp
 
-        if target in ("bambu", "dynamatic"):
-            return self.export_c(target)
-        if target != "vitis":
-            raise ValueError(f"unsupported C++ target: {target}")
-        return emit_cpp(self, allow_flush_to_zero=allow_flush_to_zero)
+        return emit_cpp(self, target, allow_flush_to_zero)
 
-    def export_c(self, target: str) -> str:
-        """Return standalone C99 with raw-bit ports for Bambu or Dynamatic."""
-        from .portable import emit_c
+    def export_c(self, target: str, *, force_c99: bool = False) -> str:
+        """Generate C source for Bambu or Dynamatic.
 
-        return emit_c(self, target)
+        Parameters
+        ----------
+        target : {"bambu", "dynamatic"}
+            Synthesis tool.
+        force_c99 : bool, optional
+            Use portable integer carriers even when Dynamatic can use
+            exact-width ``_BitInt`` ports and arithmetic.
 
-    def export_project(self, target: str) -> dict[str, str]:
-        """Return filenames and text for a Bambu or Dynamatic project.
+        Returns
+        -------
+        str
+            C with raw integer ports for fixed point, or C
+            with floating-point ports. For TrueFloat, use the accompanying
+            options from :meth:`export_project` to synthesize the custom format.
 
-        Write the files into a dedicated directory with LF newlines. Run
-        ``sh run.sh`` there to invoke the selected tool and generate RTL.
+        Raises
+        ------
+        CompileError
+            If a format, operation or policy is unsupported.
+        ValueError
+            If the target is unknown.
         """
-        from .portable import emit_project
+        from ._export import emit_c
 
-        return emit_project(self, target)
+        return emit_c(self, target, force_c99)
+
+    def export_project(self, target: str, *, force_c99: bool = False) -> dict[str, str]:
+        """Generate source and a matching synthesis launcher.
+
+        Parameters
+        ----------
+        target : {"bambu", "dynamatic"}
+            Bambu uses ac_fixed for fixed point and TrueFloat for floating
+            point. Dynamatic uses C with integer or floating-point ports.
+        force_c99 : bool, optional
+            Force portable fixed-point C99 instead of Bambu ac_fixed or
+            Dynamatic ``_BitInt``. Does not affect floating-point projects.
+
+        Returns
+        -------
+        dict of str to str
+            Filenames mapped to text. Write with LF newlines in a dedicated
+            directory and run ``sh run.sh`` there to generate RTL.
+
+        Raises
+        ------
+        CompileError
+            If the selected backend cannot represent the kernel.
+        ValueError
+            If the target is unknown.
+        """
+        from ._export import emit_project
+
+        return emit_project(self, target, force_c99)

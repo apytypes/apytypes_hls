@@ -1,0 +1,63 @@
+"""Choose the source language, numeric implementation and matching launcher."""
+
+from . import ac_fixed, portable, vitis
+from .float_c import emit_float
+from .ir import FloatFormat, Kernel
+
+
+def emit_cpp(kernel: Kernel, target: str | None, allow_flush_to_zero: bool) -> str:
+    if not isinstance(allow_flush_to_zero, bool):
+        raise TypeError("allow_flush_to_zero must be a bool")
+    floating = isinstance(kernel.output.format, FloatFormat)
+    if target is None:
+        target = "vitis" if floating else "ac_fixed"
+    if target == "vitis":
+        return vitis.emit_cpp(kernel, allow_flush_to_zero=allow_flush_to_zero)
+    if target in ("ac_fixed", "catapult"):
+        return ac_fixed.emit_cpp(kernel, target)
+    if target not in ("bambu", "dynamatic"):
+        raise ValueError(f"unsupported C++ target: {target}")
+    return _source(kernel, target, False)[0]
+
+
+def _source(kernel: Kernel, target: str, force_c99: bool) -> tuple[str, str, str]:
+    """Keep source, filename and required compiler options together."""
+    if not isinstance(force_c99, bool):
+        raise TypeError("force_c99 must be a bool")
+    if target not in ("bambu", "dynamatic"):
+        raise ValueError(f"unsupported C target: {target}")
+    filename = f"{kernel.name}.c"
+    if isinstance(kernel.output.format, FloatFormat):
+        source, options = emit_float(kernel, target)
+        return source, filename, options
+    if target == "bambu" and not force_c99 and not ac_fixed.needs_c99(kernel):
+        return ac_fixed.emit_cpp(kernel, target), f"{kernel.name}.cpp", "--std=c++14"
+    return portable.emit_c(kernel, target, force_c99=force_c99), filename, ""
+
+
+def emit_c(kernel: Kernel, target: str, force_c99: bool) -> str:
+    if not isinstance(force_c99, bool):
+        raise TypeError("force_c99 must be a bool")
+    return _source(kernel, target, force_c99 or target == "bambu")[0]
+
+
+def emit_project(kernel: Kernel, target: str, force_c99: bool) -> dict[str, str]:
+    source, filename, options = _source(kernel, target, force_c99)
+    script = '#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
+    if target == "bambu":
+        script += f"exec bambu {filename} --top-fname={kernel.name}"
+        script += f" {options}\n" if options else "\n"
+    else:
+        script += f"""\
+: "${{DYNAMATIC_DIR:?Set DYNAMATIC_DIR to the Dynamatic installation root}}"
+project=$(pwd)
+cd "$DYNAMATIC_DIR"
+cat > "$project/run.dyn" <<EOF
+set-src $project/{filename}
+compile
+write-hdl
+exit
+EOF
+exec ./bin/dynamatic --run "$project/run.dyn" --exit-on-failure
+"""
+    return {filename: source, "run.sh": script}

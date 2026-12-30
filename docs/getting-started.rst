@@ -16,7 +16,7 @@ You do not need Vitis or Graphviz for this example. The script prints the
 intermediate representation (IR), operation counts and C++ source, then
 checks the result against the Python function.
 
-To generate C and launch scripts for Bambu and Dynamatic instead, run
+To generate source and launch scripts for Bambu and Dynamatic instead, run
 ``python examples/open_source.py``. Only running the scripts requires the
 HLS tools. See :doc:`portable` for setup and RTL checks.
 
@@ -31,7 +31,7 @@ multiplies two inputs, adds a third and narrows the result:
 
 Keep the function in a Python file so the compiler can read its source.
 For the interactive examples in this guide, start Python in the
-``examples`` directory. Pass one format for each parameter:
+``examples`` directory. Pass one :class:`~apytypes_hls.FixedFormat` for each parameter:
 
 .. doctest::
 

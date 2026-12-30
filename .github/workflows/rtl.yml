@@ -39,7 +39,7 @@ jobs:
         run: |
           # Bambu's bundled Clang targets 32-bit C by default.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-multilib
+          sudo apt-get install -y --no-install-recommends g++-multilib
           if [ ! -f bambu.AppImage ]; then
             curl --fail --location --retry 3 -o bambu.AppImage \
               https://release.bambuhls.eu/bambu-2024.10.AppImage
@@ -85,7 +85,7 @@ jobs:
           bash ./build.sh --release --use-prebuilt-llvm --threads 2
           echo "DYNAMATIC_DIR=$PWD" >> "$GITHUB_ENV"
 
-      - name: Synthesize the generated filter and verify top-level RTL
+      - name: Synthesize fixed- and floating-point kernels and verify top-level RTL
         run: |
           # A missing tool must fail CI, not trigger the local pytest skip.
           if [ "${{ matrix.target }}" = bambu ]; then

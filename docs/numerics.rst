@@ -25,11 +25,11 @@ For ``fixed<I,F>``, one step is ``2**-F``. A left shift by one changes
 the format to ``fixed<I+1,F-1>`` without changing the stored bits. A
 cast, by contrast, may discard fractional bits or overflow.
 
-The compiler resolves quantization and overflow **independently**, in
-order of precedence:
+The compiler resolves :class:`~apytypes.QuantizationMode` and
+:class:`~apytypes.OverflowMode` **independently**, in order of precedence:
 
 1. An explicit argument to ``.cast()``.
-2. The innermost inline ``with APyFixedCastContext(...):`` in the
+2. The innermost inline :class:`~apytypes.APyFixedCastContext` in the
    function that specifies that setting.
 3. The corresponding keyword to ``hls.compile``, defaulting to ``TRN``
    (round toward negative infinity) and ``WRAP`` (wrap on overflow).
@@ -71,7 +71,7 @@ widths. The sign takes one more bit. The bias *B* defaults to
 
 Unlike the fixed-point settings, the active floating-point rounding mode
 is captured at compilation unless you pass ``float_quantization=``.
-An inline ``APyFloatQuantizationContext`` changes it locally, and an
+An inline :class:`~apytypes.APyFloatQuantizationContext` changes it locally, and an
 explicit cast mode wins for that cast. Replay uses the recorded modes.
 Literal conversion and ``APyFloat.from_float`` use ties-to-even;
 ``APyFloat.from_bits`` preserves the supplied bit pattern.

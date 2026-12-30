@@ -2,8 +2,8 @@
 
 Compile straight-line [APyTypes](https://github.com/apytypes/apytypes)
 scalar functions into typed dataflow graphs. Inspect and replay fixed-point
-and floating-point kernels. Export fixed-point kernels to Vitis HLS, Bambu
-or Dynamatic, or opt in to floating-point export for Vitis. Compilation uses
+and floating-point kernels. Generate source for Bambu, Catapult, Dynamatic
+or Vitis HLS. Compilation uses
 the input **formats**, not the sample values, and does not run the original
 function.
 
@@ -40,7 +40,7 @@ kernel = hls.compile(filter_step, inputs=inputs)
 kernel.print_ir()
 assert kernel.evaluate(**inputs).is_identical(filter_step(**inputs))
 assert kernel.evaluate(**inputs).to_bits() == 0x1C
-print(kernel.export_cpp(target="vitis"))
+print(kernel.export_cpp())  # Algorithmic C: ac_fixed
 ```
 
 The product needs 14 bits, the sum needs 15, and only the final cast narrows
@@ -123,27 +123,38 @@ field. Explicit cast arguments take precedence. Construct contexts directly
 in the `with` statement: saved contexts can change the outer cast policy in
 APyTypes 0.5.1.
 
-## Bambu and Dynamatic
+## Choosing an exporter
 
-Use `kernel.export_c("bambu")` or `kernel.export_c("dynamatic")` for standalone
-C99 source. Pass each input as `value.to_bits()` and decode the result with
-`kernel.output.format.from_bits(raw)`. No vendor headers are required.
+| Target | Fixed point | Floating point |
+|---|---|---|
+| `kernel.export_cpp()` | Signed `ac_fixed<W,I,true>` | Vitis, opt-in only |
+| `kernel.export_cpp("catapult")` | `ac_fixed` with a top-function pragma | Not supported |
+| `kernel.export_project("bambu")` | `ac_fixed`; C99 for `TO_POS` and `TO_AWAY` | TrueFloat, one format and rounding mode per function |
+| `kernel.export_project("dynamatic")` | `_BitInt` up to 32 bits, C99 up to 64 bits | Uniform binary32 or binary64, ties to even |
+| `kernel.export_cpp("vitis")` | `ap_fixed` | `ap_float`, opt-in only |
+
+Width limits apply to **every intermediate**. For standalone fixed-point C99,
+use `kernel.export_c(target, force_c99=True)` or pass the same flag to
+`export_project`. Only the integer C paths use raw two's-complement ports.
+For Bambu floating point, use the generated launcher: compiling the C file
+alone does **not** implement custom precision. See the
+[export guide](docs/portable.rst) for supported modes and simulation limits.
 
 The [open-source HLS example](examples/open_source.py) uses
-`kernel.export_project(target)` to write the filter kernel and a separate
-launch script for each tool. From the repository root:
+`kernel.export_project(target)` to write filter and floating-point multiply-add
+projects with separate launchers. From the repository root:
 
 ```sh
 python examples/open_source.py
 sh build/hls/bambu/run.sh       # requires bambu on PATH
 sh build/hls/dynamatic/run.sh   # set DYNAMATIC_DIR to the absolute build root
+sh build/hls/bambu-float/run.sh       # TrueFloat: E=6, M=12, bias=10
+sh build/hls/dynamatic-float/run.sh   # binary32
 ```
 
-Only the selected shell script invokes an HLS tool. All inputs and
-intermediates must fit in 64 bits. See the [C export guide](docs/portable.rst)
-for supported cast policies, tool setup and verification. The
+Only the selected shell script invokes an HLS tool. The
 [RTL workflow](.github/workflows/rtl.yml) installs each compiler in a
-separate job and checks that it produces RTL for the filter.
+separate job and checks that it produces top-level RTL for both kernels.
 
 ## Vitis and general limitations
 
@@ -152,7 +163,7 @@ For fixed point, Vitis export supports `WRAP` and `SAT` with `TRN`, `TRN_ZERO`, 
 APyTypes names. It rejects division and unmapped policies rather than
 assuming C++ expression semantics match APyTypes.
 
-Floating-point export is off by default because
+Vitis floating-point export is off by default because
 [Vitis `ap_float`](https://docs.amd.com/r/en-US/ug1399-vitis-hls/Arbitrary-Precision-Floating-Point-Library-ap_float-int-W-int-E)
 flushes subnormal operands and results to zero. If that difference is
 acceptable, export the mixed-precision kernel above with:
@@ -198,7 +209,8 @@ python -m pytest
 [Python CI](.github/workflows/tests.yml) tests Python 3.10–3.14 on Linux
 and 3.13 on Windows and macOS. [C++ CI](.github/workflows/c-simulation.yml)
 compares generated C++ with APyTypes over all 128 pairs of two small input
-formats and 14 cast policies. To run that test locally, set
+formats and 16 Algorithmic C or 14 Vitis cast policies. To run locally, set
+`AC_FIXED_INCLUDE` to the [HLSLibs headers](https://github.com/hlslibs/ac_types/tree/master/include) or
 `AP_FIXED_INCLUDE` to the `include` directory of the
 [Xilinx simulation headers](https://github.com/Xilinx/HLS_arbitrary_Precision_Types)
 and rerun pytest with a C++14 compiler (`g++` by default, or set `CXX`).

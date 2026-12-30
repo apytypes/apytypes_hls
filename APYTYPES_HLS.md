@@ -5,10 +5,9 @@ keeping that function executable as a bit-accurate reference model. The compiler
 should tell the designer which operations it found, the word length at every
 intermediate result, and where quantization and overflow occur.
 
-**Status:** The tracing and floating-point examples run with APyTypes 0.5.1. The
-`apytypes_hls` package, tracing context, scheduling API and MLIR dialect are
-proposals, not existing APyTypes features. The C++ and MLIR listings illustrate
-what a compiler would emit; they are not synthesis results.
+**Status:** The [package](README.md) implements straight-line scalar compilation,
+replay and source export. The tracing context, scheduling API and MLIR dialect
+remain proposals. The listings below illustrate the design, not synthesis results.
 
 ## From a Python expression to a typed graph
 
@@ -405,6 +404,13 @@ for that mode rather than silently switching to deterministic rounding.
 
 ## Backend A: synthesizable C++
 
+The default fixed-point exporter uses Algorithmic C `ac_fixed<W,I,true>`.
+The filter product and sum are `ac_fixed<14,5,true>` and `ac_fixed<15,6,true>`;
+only the final cast applies `AC_TRN` and `AC_WRAP`. Bambu uses this path by
+default; Catapult export also marks the top function. See the
+[export guide](docs/portable.rst) for the C99 fallback, Dynamatic's
+`_BitInt` implementation and the floating-point project options.
+
 For Vitis HLS, `ap_fixed<W,I>` takes the **total width first**. Naming the
 intermediate types makes unintended narrowing easier to spot.
 
@@ -443,6 +449,10 @@ would instead discard high bits. Check division, literals, implicit casts,
 nonstandard formats and each rounding mode independently for every backend.
 
 ### Floating-point C++ operators
+
+Bambu TrueFloat is configured per function, so the exporter rejects the
+mixed-precision example rather than widening its product. Dynamatic export
+likewise requires a uniform binary32 or binary64 kernel.
 
 For Vitis, a candidate for `float<E,M,B>` with standard bias is
 `ap_float<1+E+M,E>`. The example above would use `ap_float<16,5>` for the

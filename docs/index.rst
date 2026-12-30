@@ -22,9 +22,15 @@ in the source. It does not run the function or specialize it to sample values.
    * - Export Vitis HLS C++
      - :doc:`Supported subset <vitis>`
      - :ref:`Opt in to flush-to-zero <vitis-float>`
-   * - Export C for Bambu or Dynamatic
-     - :doc:`Up to 64 bits <portable>`
+   * - Export :doc:`Algorithmic C++ <portable>` (default) or Catapult
+     - Signed ``ac_fixed``
      - No
+   * - Export a Bambu project
+     - ``ac_fixed`` or portable C99
+     - Uniform TrueFloat format
+   * - Export a Dynamatic project
+     - ``_BitInt`` or portable C99
+     - Binary32 or binary64
 
 Start with :doc:`getting-started` to follow an eight-bit filter step from
 Python source to raw output bits. The

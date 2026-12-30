@@ -126,16 +126,34 @@ def compile(
 ) -> Kernel:
     """Build a typed kernel from a Python function without calling it.
 
-    :param func: Straight-line function with readable Python source.
-    :param inputs: Map every parameter name to an APyFixed or APyFloat sample
-        or a corresponding format. Only the format of each sample is used.
-    :param quantization: Entry rounding mode for fixed-point casts.
-    :param overflow: Entry overflow mode for fixed-point casts.
-    :param float_quantization: Entry floating-point rounding mode. If omitted,
-        capture the active APyTypes floating-point mode.
-    :raises CompileError: If the source is unavailable, the input names do
-        not match, or the function uses an unsupported construct.
+    Parameters
+    ----------
+    func : callable
+        Straight-line function with readable Python source.
+    inputs : mapping
+        Map every parameter name to an :class:`~apytypes.APyFixed` or
+        :class:`~apytypes.APyFloat` sample, or a :class:`~apytypes_hls.FixedFormat`
+        or :class:`~apytypes_hls.FloatFormat`. Sample values are ignored.
+    quantization : QuantizationMode, optional
+        Entry rounding mode for fixed-point casts. Defaults to TRN.
+    overflow : OverflowMode, optional
+        Entry overflow mode for fixed-point casts. Defaults to WRAP.
+    float_quantization : QuantizationMode, optional
+        Entry floating-point rounding mode. Defaults to the active APyTypes mode.
 
+    Returns
+    -------
+    Kernel
+        Typed operations and their input and output formats.
+
+    Raises
+    ------
+    CompileError
+        If the source is unavailable, the input names do not match, or the
+        function uses an unsupported construct.
+
+    Notes
+    -----
     With APyTypes 0.5.1, supply non-default fixed-point settings explicitly.
     Inline contexts override entry settings and explicit cast arguments take
     precedence over both.

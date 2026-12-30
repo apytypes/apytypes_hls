@@ -60,8 +60,6 @@ def _check_float(
 
 
 def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
-    if not isinstance(allow_flush_to_zero, bool):
-        raise TypeError("allow_flush_to_zero must be a bool")
     # Check operations first so failures point at the offending expression.
     formats = set()
     for op in kernel.operations:
