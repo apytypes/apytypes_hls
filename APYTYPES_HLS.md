@@ -6,8 +6,8 @@ should tell the designer which operations it found, the word length at every
 intermediate result, and where quantization and overflow occur.
 
 **Status:** The [package](README.md) compiles and replays scalar and array functions with
-branches and bounded loops and exports C, C++ and Google XLS IR. MLIR
-and general scheduling remain proposals. See the
+branches and bounded loops and exports C, C++, Google XLS IR and high-level
+MLIR. Lowering MLIR to hardware and general scheduling remain proposals. See the
 [implementation and verification plan](#implementation-and-verification-plan)
 for current test coverage and remaining work.
 
@@ -481,24 +481,25 @@ unsupported semantics, use a verified custom operator or give a diagnostic.
 
 ## Backend B: MLIR
 
-A custom dialect could preserve fixed-point formats until the compiler has
-resolved all conversions. The following is proposed syntax, not a registered
-MLIR dialect:
+The [APy dialect](lib/apytypes_hls/mlir.py) is registered with xDSL.
+`kernel.to_mlir()` constructs and verifies a module; `kernel.export_mlir()`
+prints it using generic operation syntax. The [MLIR guide](docs/mlir.rst)
+shows how to parse and interpret the result. For example:
 
 ```mlir
-func.func @filter_step(%x: !apy.fixed<3,5>, %a: !apy.fixed<2,4>,
-                       %b: !apy.fixed<3,5>) -> !apy.fixed<3,5> {
-  %p = apy.mul %x, %a
-      : (!apy.fixed<3,5>, !apy.fixed<2,4>) -> !apy.fixed<5,9>
-  %s = apy.add %p, %b
-      : (!apy.fixed<5,9>, !apy.fixed<3,5>) -> !apy.fixed<6,9>
-  %r = apy.cast %s {quantization = "TRN", overflow = "WRAP"}
-      : !apy.fixed<6,9> -> !apy.fixed<3,5>
-  return %r : !apy.fixed<3,5>
+builtin.module {
+  func.func @filter_step(%x: !apy.fixed<3, 5>, %a: !apy.fixed<2, 4>,
+                         %b: !apy.fixed<3, 5>) -> !apy.fixed<3, 5> {
+    %0 = "apy.mul"(%x, %a) : (!apy.fixed<3, 5>, !apy.fixed<2, 4>) -> !apy.fixed<5, 9>
+    %1 = "apy.add"(%0, %b) : (!apy.fixed<5, 9>, !apy.fixed<3, 5>) -> !apy.fixed<6, 9>
+    %2 = "apy.cast"(%1) {quantization = "TRN", overflow = "WRAP"}
+        : (!apy.fixed<6, 9>) -> !apy.fixed<3, 5>
+    func.return %2 : !apy.fixed<3, 5>
+  }
 }
 ```
 
-Alternatively, the frontend can lower directly to [MLIR integer types][ints]
+As a future step, lower APy operations to [MLIR integer types][ints]
 and the [arithmetic dialect][arith]. The binary point is then implicit in the
 compiler's scaling decisions. For this kernel, the product has nine fractional
 bits and the addend has five, so align the addend by four places. The final
@@ -533,7 +534,7 @@ binary16 operands exactly to `f32` before each multiply. The loop body then
 uses separate `arith.mulf` and `arith.addf` operations with an `f32` running
 sum. This is intentionally different from extending a rounded `f16` product.
 
-For other formats, retain a proposed `!apy.float<E,M,B>` type and explicit
+The current exporter retains `!apy.float<E,M,B>` for all formats and explicit
 rounding attributes until lowering to verified operators or bit-level logic.
 Check the entire lowering path for rounding, subnormals, signed zeros,
 infinities and NaNs. Do not enable contraction or reassociation through
@@ -775,10 +776,16 @@ floating-point addition and accumulator contexts.
   [XLS vectors](tests/test_portable.py) include conditional memory updates,
   a broadcast add and an overlapping reversed write.
 
+- **MLIR.** The [exporter](lib/apytypes_hls/_mlir.py) uses standard functions,
+  structured control flow and the registered APy dialect. [Round-trip tests](tests/test_mlir.py)
+  execute parsed modules against the shared raw-bit vectors and check floating
+  point, array updates, memory directives and early exits.
+
 ### Exporters and verification coverage
 
 | Target | Implemented | What the tests check |
 |---|---|---|
+| MLIR | Registered APy dialect, structured control flow and xDSL interpreter | Parse, verify and execute scalar and array kernels with raw-bit comparisons |
 | Vitis | `ap_fixed` and opt-in `ap_float` with flush-to-zero | Fixed-point C++ simulation; floating-point source checks and optional header compilation |
 | Algorithmic C / Catapult | `ac_fixed` and `ac_float` | Fixed-point C++ simulation and floating-point value comparisons, not packed-bit comparisons |
 | Bambu | `ac_fixed`, C99 and TrueFloat | Fixed-point C++ and C simulation; top-level RTL generation for fixed and floating point |
@@ -803,8 +810,9 @@ For Bambu and Dynamatic, it checks that the top-level RTL file is nonempty.
   before and after unrolling.
 - [ ] **Array extensions.** Support floating-point accumulator formats that
   cannot represent the inputs exactly.
-- [ ] **MLIR.** Emit and verify modules, lower arithmetic and control flow,
-  and compare formats and raw bits against the same scalar and array vectors.
+- [ ] **MLIR lowering.** Lower APy operations to standard arithmetic and
+  memory operations or hardware dialects. Reuse the same bit-level tests
+  after each transformation.
 - [ ] **Scheduling.** Build on the existing `hls.range` unroll and trip-count
   controls with pipelining, memory directives and external schedules. Check
   bit equivalence and run RTL co-simulation for each schedule before comparing

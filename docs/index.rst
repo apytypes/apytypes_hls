@@ -19,6 +19,9 @@ in the source. It does not run the function or specialize it to sample values.
    * - Inspect rounding
      - At casts
      - At arithmetic operations and casts
+   * - Export and interpret :doc:`MLIR <mlir>`
+     - Signed APy fixed point
+     - Custom exponent, mantissa and bias
    * - Export :doc:`Vitis HLS C++ <auto_examples/vitis>`
      - :doc:`Supported subset <vitis>`
      - :ref:`Opt in to flush-to-zero <vitis-float>`
@@ -47,6 +50,7 @@ rounding rules, see the `APyTypes documentation <https://apytypes.org/>`_.
    getting-started
    arrays
    numerics
+   mlir
    auto_examples/index
    vitis
    portable

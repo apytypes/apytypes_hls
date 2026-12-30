@@ -19,6 +19,7 @@ from apytypes import (
     OverflowMode,
     QuantizationMode,
 )
+from xdsl.dialects.builtin import ModuleOp
 
 from .directives import _MemoryDirective
 
@@ -951,6 +952,38 @@ class Kernel:
         from ._export import emit_c
 
         return emit_c(self, target, force_c99)
+
+    def to_mlir(self) -> ModuleOp:
+        """Build and verify an xDSL module using the registered APy dialect.
+
+        Returns
+        -------
+        xdsl.dialects.builtin.ModuleOp
+            A new module suitable for inspection and transformation. For
+            serialized assembly, use :meth:`export_mlir`.
+        """
+        from ._mlir import build_module
+
+        return build_module(self)
+
+    def export_mlir(self, *, debug: bool = False) -> str:
+        """Export a high-level MLIR module without invoking an MLIR toolchain.
+
+        Parameters
+        ----------
+        debug : bool, optional
+            Include Python source locations in the emitted operations.
+
+        Returns
+        -------
+        str
+            One function using the APy dialect and structured control flow.
+            Array ports are mutable references; tuple results are flattened
+            in :attr:`outputs` order. This is not a hardware lowering.
+        """
+        from ._mlir import emit_mlir
+
+        return emit_mlir(self, debug=debug)
 
     def export_xls(self) -> str:
         """Generate Google XLS IR without invoking the XLS toolchain.

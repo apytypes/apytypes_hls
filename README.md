@@ -3,7 +3,7 @@
 Compile [APyTypes](https://apytypes.org/) scalar and array functions
 with branches and bounded loops into typed IR. Inspect and replay fixed-point
 and floating-point kernels. Generate source for Bambu, Catapult, Dynamatic, Google XLS
-or Vitis HLS. Compilation uses
+or Vitis HLS, or export verified MLIR with the APy dialect. Compilation uses
 the input **formats**, not the sample values, and does not run the original
 function.
 
@@ -12,7 +12,7 @@ for worked examples, rounding rules and export limits.
 
 ## Quick start
 
-With Python 3.10 or later, from the repository root:
+With Python 3.11 or later, from the repository root:
 
 ```sh
 python -m pip install -e .
@@ -61,6 +61,24 @@ func @filter_step(%x: fixed<3,5>, %a: fixed<2,4>, %b: fixed<3,5>) {
   `kernel.operation_counts()` counts IR operations, not hardware resources.
 - `kernel.draw_graph()` returns Graphviz DOT text. Neither Graphviz nor Vitis
   is needed to compile, inspect or replay a kernel.
+
+## MLIR
+
+The included [xDSL dialect](docs/mlir.rst) preserves APyTypes formats,
+rounding and overflow. Inspect a verified module or serialize and replay it:
+
+```python
+from apytypes_hls.mlir import interpret, parse_module
+
+module = kernel.to_mlir()
+print(kernel.export_mlir())
+parsed = parse_module(kernel.export_mlir())
+result, = interpret(parsed, inputs["x"], inputs["a"], inputs["b"])
+assert result.to_bits() == 0x1C
+```
+
+The exporter uses standard functions and structured loops with custom
+`apy` operations. It does not yet lower those operations to hardware.
 
 ## Arrays and memory ports
 
@@ -356,8 +374,8 @@ widths and custom biases still raise `hls.CompileError`. Python replay
 continues to use APyTypes semantics.
 
 Unsupported syntax raises `hls.CompileError`. Unbounded loops, dynamic steps,
-dynamic array shapes, saved contexts, stochastic rounding, general scheduling, MLIR
-and direct RTL generation
+dynamic array shapes, saved contexts, stochastic rounding, general scheduling,
+MLIR-to-hardware lowering and direct RTL generation
 are outside this implementation. See the
 [design and implementation plan](APYTYPES_HLS.md) for the roadmap.
 
@@ -386,7 +404,7 @@ python -m pip install -e ".[test]"
 python -m pytest
 ```
 
-[Python CI](.github/workflows/tests.yml) tests Python 3.10–3.14 on Linux
+[Python CI](.github/workflows/tests.yml) tests Python 3.11–3.14 on Linux
 and 3.13 on Windows and macOS. [C++ CI](.github/workflows/c-simulation.yml)
 compares generated C++ with APyTypes over all 128 pairs of two small input
 formats and 16 Algorithmic C or 14 Vitis cast policies. To run locally, set

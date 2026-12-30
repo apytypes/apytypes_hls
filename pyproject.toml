@@ -7,10 +7,22 @@ name = "apytypes_hls"
 version = "0.1.0"
 description = "Inspect fixed- and floating-point APyTypes kernels and generate HLS code"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["apytypes>=0.5.1"]
+dependencies = ["apytypes>=0.5.1", "xdsl>=0.81,<0.82"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+keywords = ["fixed-point", "floating-point", "finite word length", "high-level synthesis"]
 
 [project.urls]
 Documentation = "https://apytypes.github.io/apytypes_hls/"

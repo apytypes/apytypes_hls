@@ -48,6 +48,23 @@ Compiled kernel
 .. autoclass:: Kernel
    :members:
 
+MLIR
+----
+
+See :doc:`mlir` for the dialect, calling convention and worked example.
+
+.. autofunction:: apytypes_hls.mlir.parse_module
+
+.. autofunction:: apytypes_hls.mlir.interpret
+
+.. autoclass:: apytypes_hls.mlir.FixedType
+
+.. autoclass:: apytypes_hls.mlir.FloatType
+
+.. autoclass:: apytypes_hls.mlir.BoundedIndexType
+
+.. autoclass:: apytypes_hls.mlir.ArrayType
+
 Graph inspection
 ----------------
 
