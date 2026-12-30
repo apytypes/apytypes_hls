@@ -5,7 +5,13 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from apytypes import APyFixedCastContext, OverflowMode, QuantizationMode
+from apytypes import (
+    APyFixedCastContext,
+    APyFloat,
+    APyFloatQuantizationContext,
+    OverflowMode,
+    QuantizationMode,
+)
 
 import apytypes_hls as hls
 
@@ -20,6 +26,7 @@ def test_expression_types_and_wiring():
         datapath, inputs={"x": hls.FixedFormat(2, 2), "y": hls.FixedFormat(2, 1)}
     )
     cpp = kernel.export_cpp(target="vitis")
+    assert kernel.export_cpp(allow_flush_to_zero=True) == cpp
     assert "ap_fixed<3, 2> datapath(ap_fixed<4, 2> x, ap_fixed<3, 2> y)" in cpp
     assert "ap_fixed<4, 3> v0;" in cpp
     assert "v0.range() = x.range();" in cpp
@@ -47,6 +54,108 @@ def test_temporary_names_do_not_shadow_inputs():
 
     cpp = hls.compile(double_it, inputs={"v0": hls.FixedFormat(1, 1)}).export_cpp()
     assert "vv0 = v0 + v0" in cpp
+
+
+@pytest.mark.parametrize(
+    "mode", [QuantizationMode.TIES_EVEN, QuantizationMode.RND_CONV]
+)
+def test_float_export_preserves_intermediate_precision(mode):
+    def multiply_add(x, y, z):
+        return x * y + z
+
+    half = hls.FloatFormat(5, 10)
+    kernel = hls.compile(
+        multiply_add,
+        inputs={"x": half, "y": half, "z": hls.FloatFormat(8, 7)},
+        float_quantization=mode,
+    )
+    with APyFloatQuantizationContext(QuantizationMode.TO_ZERO):
+        cpp = kernel.export_cpp(allow_flush_to_zero=True)
+    assert "#include <ap_float.h>" in cpp and "ap_fixed" not in cpp
+    assert "subnormal" in cpp
+    assert "ap_float<19, 8> multiply_add(ap_float<16, 5> x," in cpp
+    assert "ap_float<16, 5> v0 = x * y;" in cpp
+    assert "ap_float<19, 8> v1 = ap_float<19, 8>(v0) + ap_float<19, 8>(z);" in cpp
+    with pytest.raises(hls.CompileError, match="allow_flush_to_zero=True"):
+        kernel.export_cpp()
+
+
+def float_datapath(x, y):
+    offset = APyFloat.from_bits(0xBC00, 5, 10)
+    return ((-x - offset) / (+y)).cast_to_single()
+
+
+def test_float_cast_signs_division_and_raw_constant():
+    half = hls.FloatFormat(5, 10)
+    kernel = hls.compile(float_datapath, inputs={"x": half, "y": half})
+    cpp = kernel.export_cpp(allow_flush_to_zero=True)
+    assert 'v0.bits_ref() = ap_uint<16>("0xbc00");' in cpp
+    assert "v1 = -x;" in cpp
+    assert "v2 = v1 - v0;" in cpp
+    assert "v3 = y;" in cpp
+    assert "v4 = v2 / v3;" in cpp
+    assert "ap_float<32, 8> v5 = ap_float<32, 8>(v4);" in cpp
+
+
+def test_float_export_rejects_non_nearest_even_at_each_rounding_site():
+    def arithmetic(x):
+        a = x * x
+        with APyFloatQuantizationContext(QuantizationMode.TO_ZERO):
+            return a + x
+
+    def cast(x):
+        return (x + x).cast_to_half(quantization=QuantizationMode.TIES_AWAY)
+
+    for func, mode in [(arithmetic, "TO_ZERO"), (cast, "TIES_AWAY")]:
+        kernel = hls.compile(func, inputs={"x": hls.FloatFormat(8, 23)})
+        with pytest.raises(hls.CompileError, match=mode) as exc:
+            kernel.export_cpp(allow_flush_to_zero=True)
+        assert exc.value.location == kernel.operations[-1].location
+
+
+def test_float_ports_and_format_checks():
+    def identity(x):
+        return x
+
+    def narrow(x):
+        return x.cast(5, 10, bias=10)
+
+    half = hls.FloatFormat(5, 10)
+    kernel = hls.compile(identity, inputs={"x": half})
+    assert "ap_float<16, 5> identity(ap_float<16, 5> x)" in kernel.export_cpp(
+        allow_flush_to_zero=True
+    )
+    with pytest.raises(TypeError, match="bool"):
+        kernel.export_cpp(allow_flush_to_zero="False")
+    for fmt in (hls.FloatFormat(3, 5), hls.FloatFormat(17, 7), hls.FloatFormat(5, 2)):
+        with pytest.raises(hls.CompileError, match="widths"):
+            hls.compile(identity, inputs={"x": fmt}).export_cpp(
+                allow_flush_to_zero=True
+            )
+    for func, fmt in [(identity, hls.FloatFormat(5, 10, 10)), (narrow, half)]:
+        with pytest.raises(hls.CompileError, match="standard bias"):
+            hls.compile(func, inputs={"x": fmt}).export_cpp(allow_flush_to_zero=True)
+
+
+@pytest.mark.skipif(
+    not os.getenv("AP_FLOAT_INCLUDE"), reason="set AP_FLOAT_INCLUDE for Vitis headers"
+)
+def test_ap_float_header_compilation(tmp_path):
+    half = hls.FloatFormat(5, 10)
+    kernel = hls.compile(float_datapath, inputs={"x": half, "y": half})
+    source = tmp_path / "float_datapath.cpp"
+    source.write_text(kernel.export_cpp(allow_flush_to_zero=True), encoding="utf-8")
+    subprocess.run(
+        [
+            os.getenv("CXX", "g++"),
+            "-std=c++17",
+            "-fsyntax-only",
+            "-I",
+            os.environ["AP_FLOAT_INCLUDE"],
+            source,
+        ],
+        check=True,
+    )
 
 
 @pytest.mark.skipif(

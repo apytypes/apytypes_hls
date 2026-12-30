@@ -1,8 +1,12 @@
-"""Vitis HLS C++ emission for signed scalar fixed-point kernels."""
+"""Vitis HLS C++ emission for ap_fixed and opt-in ap_float kernels."""
 
-from .ir import CompileError, FloatFormat, Format, Kernel
+from apytypes import QuantizationMode
+
+from ._c_common import temporary_prefix
+from .ir import CompileError, FixedFormat, FloatFormat, Format, Kernel, Operation
 
 _BINARY = {"mul": "*", "add": "+", "sub": "-"}
+_FLOAT_BINARY = {"fmul": "*", "fadd": "+", "fsub": "-", "fdiv": "/"}
 _QUANTIZATION = {
     "TRN": "AP_TRN",
     "TO_NEG": "AP_TRN",
@@ -21,49 +25,72 @@ _QUANTIZATION = {
 }
 _OVERFLOW = {"WRAP": "AP_WRAP", "SAT": "AP_SAT"}
 
-_RESERVED = set(
-    """
-    alignas alignof and and_eq asm auto bitand bitor bool break case catch char
-    char8_t char16_t char32_t class compl concept const consteval constexpr
-    constinit const_cast continue co_await co_return co_yield decltype default
-    delete do double dynamic_cast else enum explicit export extern false float
-    for friend goto if inline int long mutable namespace new noexcept not not_eq
-    nullptr operator or or_eq private protected public register reinterpret_cast
-    requires return short signed sizeof static static_assert static_cast struct
-    switch template this thread_local throw true try typedef typeid typename
-    union unsigned using virtual void volatile wchar_t while xor xor_eq
-    ap_fixed ap_ufixed ap_int ap_uint
-""".split()
-)
-
 
 def _type(fmt: Format, *modes: str) -> str:
     if isinstance(fmt, FloatFormat):
-        raise CompileError("Vitis floating-point ports are not supported")
+        return f"ap_float<{fmt.bits}, {fmt.exp_bits}>"
     params = ", ".join((str(fmt.bits), str(fmt.int_bits), *modes))
     return f"ap_fixed<{params}>"
 
 
-def emit_cpp(kernel: Kernel) -> str:
-    # Even nearest-even ap_float arithmetic can flush subnormals. Samples
-    # cannot prove that all runtime inputs and intermediates are normal.
-    for op in kernel.operations:
-        if isinstance(op.result.format, FloatFormat):
+def _check_float(
+    fmt: FloatFormat, allow_flush_to_zero: bool, op: Operation | None = None
+) -> None:
+    location = op.location if op else None
+    if not allow_flush_to_zero:
+        raise CompileError(
+            "Vitis floating-point ports and operations require "
+            "allow_flush_to_zero=True: ap_float does not preserve subnormals",
+            location,
+        )
+    if op and (op.opcode in _FLOAT_BINARY or op.opcode == "fcast"):
+        if op.quantization not in (
+            QuantizationMode.TIES_EVEN,
+            QuantizationMode.RND_CONV,
+        ):
             raise CompileError(
-                f"no bit-exact Vitis floating-point lowering for {op.label()} "
-                f"with {op.result.format}: ap_float does not preserve subnormals",
-                op.location,
+                f"unsupported Vitis {op.label()}: ap_float requires TIES_EVEN",
+                location,
             )
+    if fmt.bias != (1 << (fmt.exp_bits - 1)) - 1:
+        raise CompileError(f"Vitis ap_float requires standard bias: {fmt}", location)
+    # UG1399 counts the implicit leading bit in the significand width W - E.
+    if not (4 <= fmt.exp_bits <= 16 and 4 <= fmt.man_bits + 1 <= 64):
+        raise CompileError(f"unsupported Vitis ap_float widths: {fmt}", location)
+
+
+def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
+    if not isinstance(allow_flush_to_zero, bool):
+        raise TypeError("allow_flush_to_zero must be a bool")
+    # Check operations first so failures point at the offending expression.
+    formats = set()
+    for op in kernel.operations:
+        fmt = op.result.format
+        formats.add(type(fmt))
+        if isinstance(fmt, FloatFormat):
+            _check_float(fmt, allow_flush_to_zero, op)
+    for v in kernel.inputs:
+        formats.add(type(v.format))
+        if isinstance(v.format, FloatFormat):
+            _check_float(v.format, allow_flush_to_zero)
+
+    headers = []
+    reserved = {"ap_fixed", "ap_ufixed", "ap_int", "ap_uint"}
+    if FixedFormat in formats:
+        headers.append("#include <ap_fixed.h>")
+    if FloatFormat in formats:
+        reserved.add("ap_float")
+        headers.extend(
+            [
+                "#include <ap_float.h>",
+                "// Vitis ap_float flushes subnormal operands and results to zero.",
+            ]
+        )
     names = {v: v.name for v in kernel.inputs}
-    for name in [kernel.name, *names.values()]:
-        if not name.isascii() or name in _RESERVED or "__" in name:
-            raise CompileError(f"unsupported C++ identifier: {name}")
-    prefix = "v"
-    while any(name.startswith(prefix) for name in names.values()):
-        prefix += "v"
+    prefix = temporary_prefix(kernel, reserved=reserved)
     params = ", ".join(f"{_type(v.format)} {v.name}" for v in kernel.inputs)
     lines = [
-        "#include <ap_fixed.h>",
+        *headers,
         "",
         f"{_type(kernel.output.format)} {kernel.name}({params}) {{",
     ]
@@ -72,17 +99,27 @@ def emit_cpp(kernel: Kernel) -> str:
         name = names[op.result] = prefix + op.result.name
         fmt = op.result.format
         decl = f"    {_type(fmt)} {name}"
-        if op.opcode in _BINARY:
+        if op.opcode in _FLOAT_BINARY:
+            # Convert before arithmetic: C++ promotions need not match APyTypes.
+            left, right = (
+                arg if operand.format == fmt else f"{_type(fmt)}({arg})"
+                for arg, operand in zip(args, op.operands)
+            )
+            expr = f"{left} {_FLOAT_BINARY[op.opcode]} {right}"
+        elif op.opcode == "fcast":
+            expr = f"{_type(fmt)}({args[0]})"
+        elif op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
-        elif op.opcode in ("neg", "pos"):
-            expr = ("-" if op.opcode == "neg" else "") + args[0]
+        elif op.opcode in ("neg", "pos", "fneg", "fpos"):
+            expr = ("-" if op.opcode in ("neg", "fneg") else "") + args[0]
         elif op.opcode in ("shl", "shr", "const"):
             # APyFixed shifts move the binary point; never shift the stored word.
             if op.opcode == "const":
                 raw = f'ap_uint<{fmt.bits}>("0x{op.immediate:x}")'
             else:
                 raw = f"{args[0]}.range()"
-            lines.extend([f"{decl};", f"    {name}.range() = {raw};"])
+            accessor = "bits_ref" if isinstance(fmt, FloatFormat) else "range"
+            lines.extend([f"{decl};", f"    {name}.{accessor}() = {raw};"])
             continue
         elif op.opcode == "cast":
             quant = _QUANTIZATION.get(op.quantization.name)

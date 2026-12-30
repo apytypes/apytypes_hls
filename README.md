@@ -2,9 +2,13 @@
 
 Compile straight-line [APyTypes](https://github.com/apytypes/apytypes)
 scalar functions into typed dataflow graphs. Inspect and replay fixed-point
-and floating-point kernels, or export supported fixed-point kernels to Vitis
-HLS C++. Compilation uses the input **formats**, not the sample values, and
-does not run the original function.
+and floating-point kernels. Export fixed-point kernels to Vitis HLS, Bambu
+or Dynamatic, or opt in to floating-point export for Vitis. Compilation uses
+the input **formats**, not the sample values, and does not run the original
+function.
+
+See the [user guide and Python API reference](https://apytypes.github.io/apytypes_hls/)
+for worked examples, rounding rules and export limits.
 
 ## Quick start
 
@@ -119,22 +123,70 @@ field. Explicit cast arguments take precedence. Construct contexts directly
 in the `with` statement: saved contexts can change the outer cast policy in
 APyTypes 0.5.1.
 
-## Export and limitations
+## Bambu and Dynamatic
 
-The Vitis exporter supports `WRAP` and `SAT` with `TRN`, `TRN_ZERO`, `RND`,
+Use `kernel.export_c("bambu")` or `kernel.export_c("dynamatic")` for standalone
+C99 source. Pass each input as `value.to_bits()` and decode the result with
+`kernel.output.format.from_bits(raw)`. No vendor headers are required.
+
+The [open-source HLS example](examples/open_source.py) uses
+`kernel.export_project(target)` to write the filter kernel and a separate
+launch script for each tool. From the repository root:
+
+```sh
+python examples/open_source.py
+sh build/hls/bambu/run.sh       # requires bambu on PATH
+sh build/hls/dynamatic/run.sh   # set DYNAMATIC_DIR to the absolute build root
+```
+
+Only the selected shell script invokes an HLS tool. All inputs and
+intermediates must fit in 64 bits. See the [C export guide](docs/portable.rst)
+for supported cast policies, tool setup and verification. The
+[RTL workflow](.github/workflows/rtl.yml) installs each compiler in a
+separate job and checks that it produces RTL for the filter.
+
+## Vitis and general limitations
+
+For fixed point, Vitis export supports `WRAP` and `SAT` with `TRN`, `TRN_ZERO`, `RND`,
 `RND_ZERO`, `RND_INF`, `RND_MIN_INF` and `RND_CONV` and their equivalent
 APyTypes names. It rejects division and unmapped policies rather than
 assuming C++ expression semantics match APyTypes.
 
-Floating-point C++ export raises `hls.CompileError`:
-[Vitis `ap_float`](https://docs.amd.com/r/en-US/ug1399-vitis-hls/Arbitrary-Precision-Floating-Point-Library-ap_float-int-W-int-E) can
-flush subnormals to zero, so even a matching width and rounding mode do not
-guarantee bit-exact results.
+Floating-point export is off by default because
+[Vitis `ap_float`](https://docs.amd.com/r/en-US/ug1399-vitis-hls/Arbitrary-Precision-Floating-Point-Library-ap_float-int-W-int-E)
+flushes subnormal operands and results to zero. If that difference is
+acceptable, export the mixed-precision kernel above with:
+
+```python
+cpp = kernel.export_cpp(target="vitis", allow_flush_to_zero=True)
+```
+
+The flag does **not** change rounding. Every floating-point arithmetic
+operation and cast must use `TIES_EVEN` (or `RND_CONV`). Unsupported modes,
+widths and custom biases still raise `hls.CompileError`. Python replay
+continues to use APyTypes semantics.
 
 Unsupported syntax raises `hls.CompileError`. Branches, loops, arrays,
-saved contexts, stochastic rounding, scheduling, MLIR and RTL generation
+saved contexts, stochastic rounding, scheduling, MLIR and direct RTL generation
 are outside this implementation. See the
 [design and implementation plan](APYTYPES_HLS.md) for the roadmap.
+
+## Documentation
+
+The [documentation](https://apytypes.github.io/apytypes_hls/) is built
+with Sphinx from [docs/](docs/) and the public API docstrings. To check
+the examples and build the HTML site from the repository root:
+
+```sh
+python -m pip install -e ".[docs]"
+python -m sphinx -M doctest docs build/docs -W
+python -m sphinx -M html docs build/docs -W
+```
+
+Open `build/docs/html/index.html` in a browser. The
+[documentation workflow](.github/workflows/docs.yml) runs both checks on
+pushes and pull requests. Successful pushes to `main` and manual runs on
+`main` deploy the site to GitHub Pages.
 
 ## Testing
 

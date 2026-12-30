@@ -18,6 +18,8 @@ from apytypes import (
 
 @dataclass(frozen=True)
 class SourceLocation:
+    """Source filename and one-based line and column of an expression."""
+
     filename: str
     line: int
     column: int
@@ -27,7 +29,7 @@ class SourceLocation:
 
 
 class CompileError(ValueError):
-    """The program cannot be represented without changing its semantics."""
+    """Compilation or export failed. ``location`` is None if no source is known."""
 
     def __init__(self, message: str, location: SourceLocation | None = None):
         self.location = location
@@ -49,16 +51,20 @@ class FixedFormat:
 
     @classmethod
     def of(cls, value: APyFixed) -> FixedFormat:
+        """Read the binary point and width from a fixed-point scalar."""
         return cls(value.int_bits, value.frac_bits)
 
     @property
     def bits(self) -> int:
+        """Total width, equal to ``int_bits + frac_bits``."""
         return self.int_bits + self.frac_bits
 
     def from_bits(self, raw: int) -> APyFixed:
+        """Interpret a raw bit pattern in this format."""
         return APyFixed(raw, int_bits=self.int_bits, frac_bits=self.frac_bits)
 
     def from_float(self, number: int | float) -> APyFixed:
+        """Convert a numeric value to this format using APyFixed.from_float."""
         return APyFixed.from_float(number, self.int_bits, self.frac_bits)
 
     def __str__(self) -> str:
@@ -67,7 +73,10 @@ class FixedFormat:
 
 @dataclass(frozen=True)
 class FloatFormat:
-    """Floating point with a sign bit, stored exponent and stored mantissa."""
+    """Floating point with a sign bit, stored exponent and stored mantissa.
+
+    An omitted bias is resolved to ``2**(exp_bits - 1) - 1`` at construction.
+    """
 
     exp_bits: int
     man_bits: int
@@ -88,16 +97,20 @@ class FloatFormat:
 
     @classmethod
     def of(cls, value: APyFloat) -> FloatFormat:
+        """Read the exponent width, mantissa width and bias from a scalar."""
         return cls(value.exp_bits, value.man_bits, value.bias)
 
     @property
     def bits(self) -> int:
+        """Total width, equal to ``1 + exp_bits + man_bits``."""
         return 1 + self.exp_bits + self.man_bits
 
     def from_bits(self, raw: int) -> APyFloat:
+        """Interpret a raw bit pattern in this format, including special values."""
         return APyFloat.from_bits(raw, self.exp_bits, self.man_bits, self.bias)
 
     def from_float(self, number: int | float) -> APyFloat:
+        """Convert a numeric value to this format using ties-to-even rounding."""
         return APyFloat.from_float(number, self.exp_bits, self.man_bits, self.bias)
 
     def __str__(self) -> str:
@@ -116,6 +129,8 @@ def scalar_format(value: Scalar) -> Format:
 
 @dataclass(frozen=True)
 class Value:
+    """A named input or operation result and its scalar format."""
+
     name: str
     format: Format
 
@@ -145,16 +160,23 @@ def float_binary(
 
 @dataclass(frozen=True)
 class Operation:
+    """One instruction with ordered operands, a typed result and a source location.
+
+    ``immediate`` holds the raw bits of a constant or a signed shift distance.
+    ``quantization`` and ``overflow`` record the effective modes where applicable.
+    Unused fields are None.
+    """
+
     opcode: str
     operands: tuple[Value, ...]
     result: Value
     location: SourceLocation
-    # Raw bit pattern for const, signed distance for shl/shr.
     immediate: int | None = None
     quantization: QuantizationMode | None = None
     overflow: OverflowMode | None = None
 
     def label(self) -> str:
+        """Return the opcode and its modes or immediate for display."""
         if self.opcode == "cast":
             return f"cast {{quant={self.quantization.name}, overflow={self.overflow.name}}}"
         if self.quantization is not None:
@@ -164,6 +186,7 @@ class Operation:
         return self.opcode
 
     def evaluate(self, *args: Scalar) -> Scalar:
+        """Apply this instruction to scalar values in operand order."""
         fmt = self.result.format
         if self.opcode == "const":
             return fmt.from_bits(self.immediate)
@@ -188,6 +211,12 @@ class Operation:
 
 @dataclass(frozen=True)
 class Kernel:
+    """A compiled function with named inputs, ordered operations and one output.
+
+    Each operation consumes inputs or earlier results. Use ``output.format``
+    to inspect the return type without evaluating the kernel.
+    """
+
     name: str
     inputs: tuple[Value, ...]
     operations: tuple[Operation, ...]
@@ -203,6 +232,7 @@ class Kernel:
         return "\n".join([*lines, f"  return {self.output}", "}"])
 
     def print_ir(self, *, file: TextIO | None = None) -> None:
+        """Print the typed IR to a text stream (standard output by default)."""
         print(self, file=file)
 
     def operation_counts(self) -> dict[str, int]:
@@ -222,7 +252,10 @@ class Kernel:
         return "\n".join([*lines, f'  "{self.output}" -> "return";', "}"])
 
     def evaluate(self, **inputs: Scalar) -> Scalar:
-        """Replay the IR on new data without calling the original function."""
+        """Replay the IR on APyTypes scalars using the recorded modes.
+
+        :raises ValueError: If input names or formats differ from the kernel's.
+        """
         if inputs.keys() != {v.name for v in self.inputs}:
             raise ValueError("input names do not match the compiled kernel")
         for v in self.inputs:
@@ -233,10 +266,39 @@ class Kernel:
             inputs[op.result.name] = op.evaluate(*(inputs[v.name] for v in op.operands))
         return inputs[self.output.name]
 
-    def export_cpp(self, target: str = "vitis") -> str:
-        """Return C++ source for the requested HLS backend."""
+    def export_cpp(
+        self, target: str = "vitis", *, allow_flush_to_zero: bool = False
+    ) -> str:
+        """Return C++ source without invoking a compiler or synthesis tool.
+
+        Bambu and Dynamatic use the C++-compatible C source from :meth:`export_c`.
+
+        :param allow_flush_to_zero: Permit Vitis ``ap_float`` to flush subnormal
+            operands and results to zero. This does not relax rounding checks
+            or change APyTypes replay.
+        :raises ValueError: If the target is not vitis, bambu or dynamatic.
+        :raises CompileError: If the backend cannot represent the kernel.
+        """
         from .vitis import emit_cpp
 
+        if target in ("bambu", "dynamatic"):
+            return self.export_c(target)
         if target != "vitis":
             raise ValueError(f"unsupported C++ target: {target}")
-        return emit_cpp(self)
+        return emit_cpp(self, allow_flush_to_zero=allow_flush_to_zero)
+
+    def export_c(self, target: str) -> str:
+        """Return standalone C99 with raw-bit ports for Bambu or Dynamatic."""
+        from .portable import emit_c
+
+        return emit_c(self, target)
+
+    def export_project(self, target: str) -> dict[str, str]:
+        """Return filenames and text for a Bambu or Dynamatic project.
+
+        Write the files into a dedicated directory with LF newlines. Run
+        ``sh run.sh`` there to invoke the selected tool and generate RTL.
+        """
+        from .portable import emit_project
+
+        return emit_project(self, target)

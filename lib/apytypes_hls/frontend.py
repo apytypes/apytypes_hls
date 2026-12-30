@@ -124,11 +124,21 @@ def compile(
     overflow: OverflowMode = OverflowMode.WRAP,
     float_quantization: QuantizationMode | None = None,
 ) -> Kernel:
-    """Compile a source-backed function using only its input formats.
+    """Build a typed kernel from a Python function without calling it.
 
-    APyTypes does not expose getters for the ambient fixed-point cast context.
-    Supply non-default fixed-point entry settings here. Floating arithmetic
-    captures the ambient mode unless float_quantization is supplied.
+    :param func: Straight-line function with readable Python source.
+    :param inputs: Map every parameter name to an APyFixed or APyFloat sample
+        or a corresponding format. Only the format of each sample is used.
+    :param quantization: Entry rounding mode for fixed-point casts.
+    :param overflow: Entry overflow mode for fixed-point casts.
+    :param float_quantization: Entry floating-point rounding mode. If omitted,
+        capture the active APyTypes floating-point mode.
+    :raises CompileError: If the source is unavailable, the input names do
+        not match, or the function uses an unsupported construct.
+
+    With APyTypes 0.5.1, supply non-default fixed-point settings explicitly.
+    Inline contexts override entry settings and explicit cast arguments take
+    precedence over both.
     """
     if not inspect.isfunction(func):
         raise CompileError("expected a Python function")

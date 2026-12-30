@@ -1,0 +1,86 @@
+name: Open-source HLS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rtl:
+    name: Generate RTL with ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [bambu, dynamatic]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install package and tests
+        run: python -m pip install ".[test]"
+
+      - name: Cache the Bambu download
+        if: matrix.target == 'bambu'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bambu.AppImage
+          key: bambu-2024.10-linux-x86_64
+      - name: Install Bambu 2024.10
+        if: matrix.target == 'bambu'
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [ ! -f bambu.AppImage ]; then
+            curl --fail --location --retry 3 -o bambu.AppImage \
+              https://release.bambuhls.eu/bambu-2024.10.AppImage
+          fi
+          echo "BAMBU_SHA256  bambu.AppImage" | sha256sum --check
+          chmod +x bambu.AppImage
+          # Extract rather than requiring FUSE on the runner.
+          ./bambu.AppImage --appimage-extract > /dev/null
+          mkdir -p bin
+          ln -s "$PWD/squashfs-root/AppRun" bin/bambu
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+
+      - name: Check out Dynamatic
+        id: dynamatic
+        if: matrix.target == 'dynamatic'
+        uses: actions/checkout@v6
+        with:
+          repository: EPFL-LAP/dynamatic
+          ref: 66a799c46b6dfc4987d89a800add1ceb04b5855a
+          path: dynamatic
+          persist-credentials: false
+      - name: Cache compiled Dynamatic objects
+        if: matrix.target == 'dynamatic'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: dynamatic-ubuntu-24.04-${{ steps.dynamatic.outputs.commit }}
+      - name: Build Dynamatic with prebuilt LLVM
+        if: matrix.target == 'dynamatic'
+        working-directory: dynamatic
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld ccache cmake ninja-build python3.12-venv python3.12-dev \
+            graphviz libreadline-dev libboost-all-dev pkg-config ghdl verilator
+          bash ./build.sh --release --use-prebuilt-llvm --threads 2
+          echo "DYNAMATIC_DIR=$PWD" >> "$GITHUB_ENV"
+
+      - name: Synthesize the generated filter and verify top-level RTL
+        run: |
+          # A missing tool must fail CI, not trigger the local pytest skip.
+          if [ "${{ matrix.target }}" = bambu ]; then
+            command -v bambu
+          else
+            test -x "${DYNAMATIC_DIR:?}/bin/dynamatic"
+          fi
+          python -m pytest -vs 'tests/test_portable.py::test_rtl_generation[${{ matrix.target }}]'
