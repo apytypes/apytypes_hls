@@ -1,9 +1,10 @@
 """High-level synthesis from APyTypes programs."""
 
-from .directives import range
+from .directives import max_iterations, range
 from .frontend import compile
 from .ir import (
     BoolFormat,
+    CheckBound,
     Comparison,
     CompileError,
     FixedFormat,
@@ -20,6 +21,7 @@ from .ir import (
 
 __all__ = [
     "BoolFormat",
+    "CheckBound",
     "CompileError",
     "Comparison",
     "FixedFormat",
@@ -33,5 +35,6 @@ __all__ = [
     "SourceLocation",
     "Value",
     "compile",
+    "max_iterations",
     "range",
 ]

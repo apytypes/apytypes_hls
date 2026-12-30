@@ -2,15 +2,15 @@
 
 from . import ac_fixed, ac_float, portable, vitis
 from .float_c import emit_float
-from .ir import BoolFormat, FloatFormat, Kernel
+from .ir import BoolFormat, FloatFormat, IndexFormat, Kernel
 
 
 def _float_format(kernel: Kernel) -> FloatFormat | None:
-    """A Boolean result alone does not identify the arithmetic backend."""
+    """A Boolean or integer result alone does not identify the arithmetic backend."""
     fmt = kernel.output.format
     if isinstance(fmt, FloatFormat):
         return fmt
-    if isinstance(fmt, BoolFormat):
+    if isinstance(fmt, (BoolFormat, IndexFormat)):
         for value in kernel.inputs:
             if isinstance(value.format, FloatFormat):
                 return value.format

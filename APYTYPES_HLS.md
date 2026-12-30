@@ -753,6 +753,8 @@ floating-point addition and accumulator contexts.
    changing accumulator widths and trip counts not divisible by the unroll
    factor. Check that `continue`, `break` and early returns respect nested
    loop boundaries, partially unrolled groups and loop `else` clauses.
+   Distinguish runtime integer ports from static parameters. Verify capped
+   dynamic ranges and bounded `while` loops at zero and maximum trips.
 4. **Arrays:** Add indexing, updates, reductions, matrix multiplication and
    convolution. Verify shape, aliasing, reduction order and accumulator policy.
 5. **MLIR:** Verify emitted modules, lower numerical operations and compare

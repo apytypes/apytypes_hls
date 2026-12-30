@@ -228,7 +228,7 @@ class BoolFormat:
 
 @dataclass(frozen=True)
 class IndexFormat:
-    """Signed integer with inclusive bounds inferred from range and arithmetic.
+    """Signed integer with inclusive bounds declared on ports or inferred in IR.
 
     Unlike a fixed-point value, an index uses Python integer arithmetic.
     Its width describes sufficient storage, not a wrapping policy.
@@ -252,13 +252,15 @@ class IndexFormat:
         return f"index<{self.lower},{self.upper}>"
 
 
-Scalar = APyFixed | APyFloat | bool
-Format = FixedFormat | FloatFormat | BoolFormat
+Scalar = APyFixed | APyFloat | bool | int
+Format = FixedFormat | FloatFormat | BoolFormat | IndexFormat
 
 
 def scalar_format(value: Scalar) -> Format:
     if isinstance(value, bool):
         return BoolFormat()
+    if type(value) is int:
+        return IndexFormat(value, value)
     if isinstance(value, APyFloat):
         return FloatFormat.of(value)
     return FixedFormat.of(value)
@@ -278,7 +280,7 @@ class Value:
     """
 
     name: str
-    format: Format | IndexFormat
+    format: Format
 
     def __str__(self) -> str:
         return f"%{self.name}"
@@ -477,7 +479,21 @@ class For:
     opcode = "for"
 
 
-Instruction = Operation | If | For
+@dataclass(frozen=True)
+class CheckBound:
+    """Replay-only final while test, skipped on exhaustion, break or return.
+
+    The test region is not hardware and is not included in operation counts.
+    """
+
+    stopped: Value | None
+    test: Region
+    limit: int
+    location: SourceLocation
+    opcode = "check_bound"
+
+
+Instruction = Operation | If | For | CheckBound
 
 
 def _walk(ops: tuple[Instruction, ...]) -> Iterator[Instruction]:
@@ -499,6 +515,13 @@ def _print_block(ops, indent):
         if isinstance(op, Operation):
             expr = f"{op.label()} {_values(op.operands)}".rstrip()
             yield f"{indent}{op.result} = {expr} : {op.result.format}"
+            continue
+        if isinstance(op, CheckBound):
+            guard = f" unless {op.stopped}" if op.stopped is not None else ""
+            yield f"{indent}check_bound {op.limit}{guard} {{"
+            yield from _print_block(op.test.operations, indent + "  ")
+            yield f"{indent}  assert not {op.test.outputs[0]}"
+            yield f"{indent}}}"
             continue
         lhs = f"{_values(op.results)} = " if op.results else ""
         if isinstance(op, If):
@@ -527,6 +550,14 @@ def _execute(ops, values):
     for op in ops:
         if isinstance(op, Operation):
             values[op.result] = op.evaluate(*(values[v] for v in op.operands))
+            continue
+        if isinstance(op, CheckBound):
+            if op.stopped is None or not values[op.stopped]:
+                _execute(op.test.operations, values)
+                if values[op.test.outputs[0]]:
+                    raise ValueError(
+                        f"{op.location}: while loop exceeded max_iterations({op.limit})"
+                    )
             continue
         if isinstance(op, If):
             c = op.condition
@@ -626,6 +657,13 @@ class Kernel:
                     lines.append(f'  "{src}" -> "{v}" [label="{i}"];')
                 continue
             control = f"control{index}"
+            if isinstance(op, CheckBound):
+                lines.append(
+                    f'  "{control}" [shape=box, label="check_bound {op.limit}"];'
+                )
+                if op.stopped is not None:
+                    lines.append(f'  "{op.stopped}" -> "{control}" [label="skip"];')
+                continue
             if isinstance(op, If):
                 lines.append(
                     f'  "{control}" [shape=diamond, label="if {op.condition}"];'
@@ -661,24 +699,28 @@ class Kernel:
 
         Parameters
         ----------
-        **inputs : APyFixed, APyFloat or bool
-            Scalar values keyed by parameter name.
+        **inputs : APyFixed, APyFloat, bool or int
+            Runtime values keyed by port name. Integers must lie in the declared interval.
 
         Returns
         -------
-        APyFixed, APyFloat or bool
-            Result computed by APyTypes.
+        APyFixed, APyFloat, bool or int
+            Result computed by the kernel.
 
         Raises
         ------
         ValueError
-            If input names or formats differ from the compiled kernel.
+            If input names or formats differ from the compiled kernel, or a
+            while loop exceeds its declared iteration bound.
         """
         if inputs.keys() != {v.name for v in self.inputs}:
             raise ValueError("input names do not match the compiled kernel")
         for v in self.inputs:
             x = inputs[v.name]
-            if (
+            if isinstance(v.format, IndexFormat):
+                if type(x) is not int or not v.format.lower <= x <= v.format.upper:
+                    raise ValueError(f"{v.name} must be an integer in {v.format}")
+            elif (
                 not isinstance(x, (APyFixed, APyFloat, bool))
                 or scalar_format(x) != v.format
             ):
@@ -762,7 +804,7 @@ class Kernel:
         Returns
         -------
         str
-            A package with one top function. Fixed-point ports carry raw
+            A package with one top function. Fixed-point and integer ports carry
             two's-complement bits; Boolean ports carry one bit. Branches
             become selects and bounded loops are fully expanded.
             Reserved names (including the output port ``out``) receive
@@ -771,7 +813,7 @@ class Kernel:
         Raises
         ------
         :exc:`~apytypes_hls.CompileError`
-            If the kernel uses floating point, division or an unsupported cast.
+            If the kernel uses floating point, fixed-point division or an unsupported cast.
         """
         from .xls import emit_ir
 

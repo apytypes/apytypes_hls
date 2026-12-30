@@ -6,7 +6,8 @@ Python API
 Import the public API with ``import apytypes_hls as hls``. Pass
 :class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat` or Boolean samples to
 :func:`compile`, or describe the same bit layouts with :class:`FixedFormat`,
-:class:`FloatFormat` or :class:`BoolFormat`. The resulting :class:`Kernel` records scalar
+:class:`FloatFormat` or :class:`BoolFormat`. For integer ports, use
+:class:`IndexFormat` or the type ``int``. The resulting :class:`Kernel` records scalar
 operations and structured control flow.
 
 Compilation
@@ -16,10 +17,15 @@ Compilation
 
 .. autofunction:: range
 
+.. autofunction:: max_iterations
+
 Input formats
 -------------
 
 .. autoclass:: BoolFormat
+
+.. autoclass:: IndexFormat
+   :members:
 
 .. autoclass:: FixedFormat
    :members:
@@ -36,9 +42,6 @@ Compiled kernel
 Graph inspection
 ----------------
 
-.. autoclass:: IndexFormat
-   :members:
-
 .. autoclass:: Value
 
 .. autoclass:: Operation
@@ -51,6 +54,8 @@ Graph inspection
 .. autoclass:: If
 
 .. autoclass:: For
+
+.. autoclass:: CheckBound
 
 Diagnostics
 -----------

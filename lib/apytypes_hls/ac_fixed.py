@@ -5,7 +5,15 @@ from apytypes import QuantizationMode
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, temporary_prefix
 from ._fixed_common import check_saturation
-from .ir import BoolFormat, CompileError, FixedFormat, FloatFormat, Kernel, Operation
+from .ir import (
+    BoolFormat,
+    CompileError,
+    FixedFormat,
+    FloatFormat,
+    IndexFormat,
+    Kernel,
+    Operation,
+)
 
 _BINARY = {"add": "+", "sub": "-", "mul": "*"}
 _OVERFLOW = {"WRAP": "AC_WRAP", "SAT": "AC_SAT"}
@@ -20,7 +28,9 @@ def needs_c99(kernel: Kernel) -> bool:
     )
 
 
-def _type(fmt: FixedFormat | BoolFormat, *modes: str) -> str:
+def _type(fmt: FixedFormat | BoolFormat | IndexFormat, *modes: str) -> str:
+    if isinstance(fmt, IndexFormat):
+        return "long long"
     if isinstance(fmt, BoolFormat):
         return "bool"
     params = ", ".join((str(fmt.bits), str(fmt.int_bits), "true", *modes))
@@ -58,7 +68,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         # A class return adds an unnamed ABI parameter (P0) that Bambu
         # 2024.10 cannot match to a port during interface analysis.
         lines.append('extern "C"')
-        if result_type != "bool":
+        if isinstance(kernel.output.format, FixedFormat):
             params.append(f"{result_type}& {prefix}out")
             result_type = "void"
     lines.append(f"{result_type} {kernel.name}({', '.join(params)}) {{")

@@ -44,7 +44,8 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
                 )
             rounding = mode
     if any(
-        v.format != fmt and not isinstance(v.format, BoolFormat) for v in kernel.inputs
+        v.format != fmt and not isinstance(v.format, (BoolFormat, IndexFormat))
+        for v in kernel.inputs
     ):
         raise CompileError(f"{target}: floating-point ports must all have format {fmt}")
 
@@ -67,6 +68,8 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
         comment = "/* Dynamatic: verify subnormals and special values against the selected IP. */"
 
     def port(v):
+        if isinstance(v.format, IndexFormat):
+            return "long long"
         return "bool" if isinstance(v.format, BoolFormat) else ctype
 
     params = ", ".join(f"{port(v)} {v.name}" for v in kernel.inputs) or "void"

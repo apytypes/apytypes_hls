@@ -176,6 +176,31 @@ an index must be static, for example in a fixed-point shift or cast width.
 loop, and `return` exits the whole kernel. This also applies inside an
 unrolled group. A loop's `else` runs only on normal exhaustion.
 
+### Integer ports and runtime loop bounds
+
+```python
+FRAC = 4
+
+def accumulate(x, n, width):
+    for i in hls.range(n, max_tripcount=64, unroll=2):
+        x = (x + i).cast(width, FRAC)
+    return x
+
+fmt = hls.FixedFormat(8, FRAC)
+kernel = hls.compile(accumulate, inputs={"x": fmt, "n": hls.IndexFormat(0, 64)},
+                     static={"width": 8})
+result = kernel.evaluate(x=fmt.from_float(1.5), n=3)
+```
+
+`n` is a runtime integer with inclusive bounds. Use `int` for a signed
+32-bit input. Integer results are supported too. The compiler binds
+`width` and the global `FRAC` at compile time, so neither is a port.
+
+`max_tripcount` caps the range in both Python and hardware. For a
+data-dependent `while`, use `with hls.max_iterations(64):` around one
+loop. This declares a bound rather than interrupting Python; IR replay
+checks it. See [runtime loop bounds](docs/numerics.rst) for examples.
+
 ## Choosing an exporter
 
 | Target | Fixed point | Floating point |
@@ -254,7 +279,7 @@ operation and cast must use `TIES_EVEN` (or `RND_CONV`). Unsupported modes,
 widths and custom biases still raise `hls.CompileError`. Python replay
 continues to use APyTypes semantics.
 
-Unsupported syntax raises `hls.CompileError`. Dynamic loop bounds, `while`,
+Unsupported syntax raises `hls.CompileError`. Unbounded loops, dynamic steps,
 arrays, saved contexts, stochastic rounding, general scheduling, MLIR
 and direct RTL generation
 are outside this implementation. See the

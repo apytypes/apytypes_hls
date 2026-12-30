@@ -14,6 +14,8 @@ from .ir import (
 
 
 def _type(fmt: Format, op: Operation | None = None) -> str:
+    if isinstance(fmt, IndexFormat):
+        return "long long"
     if isinstance(fmt, BoolFormat):
         return "bool"
     location = op.location if op else None

@@ -165,6 +165,33 @@ def _vectors():
             return (x + 1).cast(3, 1)
         return (x + i).cast(3, 1)
 
+    def bounded(x, n):
+        for i in hls.range(n, max_tripcount=7, unroll=3):
+            if x == i:
+                break
+            x = (x + 1).cast(3, 1)
+        else:
+            x = (x - 1).cast(3, 1)
+        return x
+
+    def count(x, n):
+        steps = 0
+        with hls.max_iterations(15):
+            while steps < n:
+                steps += 1
+                if x < steps:
+                    break
+        return steps
+
+    fmt = F(3, 1)
+    for fn in (bounded, count):
+        kernel = hls.compile(fn, inputs={"x": fmt, "n": hls.IndexFormat(0, 15)})
+        cases = []
+        for x, n in product(range(16), repeat=2):
+            answer = fn(fmt.from_bits(x), n)
+            cases.append(((x, n), answer if type(answer) is int else answer.to_bits()))
+        yield kernel, cases
+
     def swap(x, y):
         for _ in range(3):
             old = x
@@ -363,6 +390,16 @@ def _xls_testbench(kernel, cases):
 def _xls_vectors():
     yield filter_kernel(), [((40, 8, 8), 28)]
     yield from _vectors()
+
+    def signed_count(n):
+        with hls.max_iterations(8):
+            while n < 0:
+                n += 1
+        return n - 3
+
+    kernel = hls.compile(signed_count, inputs={"n": hls.IndexFormat(-8, 7)})
+    mask = (1 << kernel.output.format.bits) - 1
+    yield kernel, [((n & 15,), signed_count(n) & mask) for n in range(-8, 8)]
 
     def wide_product(x, y):
         return x * y

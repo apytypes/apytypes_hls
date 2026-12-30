@@ -81,6 +81,12 @@ def test_incompatible_formats_and_modes():
 
 @pytest.mark.parametrize("fmt, ctype", [(F(8, 23), "float"), (F(11, 52), "double")])
 def test_native_float_simulation(tmp_path, fmt, ctype):
+    def count(x, n):
+        with hls.max_iterations(8):
+            while x < n:
+                n -= 1
+        return n
+
     def datapath(x, y):
         return (-x - 0.125) / (+y)
 
@@ -108,12 +114,17 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
     if not cc:
         pytest.skip("install Clang or GCC for C simulation")
     source += kernel_for(fmt).export_c("dynamatic")
+    source += hls.compile(
+        count, inputs={"x": fmt, "n": hls.IndexFormat(-4, 4)}
+    ).export_c("dynamatic")
     source += hls.compile(feedback, inputs={"x": fmt, "y": fmt}).export_c("dynamatic")
     source += hls.compile(enabled, inputs={"x": fmt, "flag": True}).export_c(
         "dynamatic"
     )
     source += "\nint main(void) {\n"
     for x, y in [(1.0, 3.0), (-1.25, 0.75), (0.0, -0.5)]:
+        expected = count(fmt.from_float(x), 4)
+        source += f"    if (count({x}, 4) != {expected}) return 4;\n"
         expected = float(datapath(fmt.from_float(x), fmt.from_float(y)))
         source += f"    if (datapath({x}, {y}) != {expected!r}) return 1;\n"
         expected = float(feedback(fmt.from_float(x), fmt.from_float(y)))

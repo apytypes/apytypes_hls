@@ -2,6 +2,7 @@
 
 from .ir import (
     BoolFormat,
+    CheckBound,
     Comparison,
     CompileError,
     FloatFormat,
@@ -31,6 +32,9 @@ _RESERVED = set(
 
 def temporary_prefix(kernel: Kernel, *, reserved: set[str]) -> str:
     """Keep the external names and allocate a disjoint namespace for temporaries."""
+    for v in (*kernel.inputs, kernel.output):
+        if isinstance(v.format, IndexFormat) and v.format.bits > 64:
+            raise CompileError(f"C/C++ integer port {v} exceeds signed 64-bit range")
     names = [kernel.name, *(v.name for v in kernel.inputs)]
     for name in names:
         if (
@@ -140,6 +144,8 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
 
     def block(ops):
         for op in ops:
+            if isinstance(op, CheckBound):
+                continue  # Replay-only assertion, not a hardware operation.
             if isinstance(op, Operation):
                 if isinstance(op.result.format, IndexFormat):
                     if op.result.format.bits > 64:

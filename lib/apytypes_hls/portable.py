@@ -199,6 +199,8 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     emitter = _BitIntEmitter(32) if bitint else _Emitter(32 if widest <= 32 else 64)
 
     def port(fmt):
+        if isinstance(fmt, IndexFormat):
+            return "long long"
         return "bool" if isinstance(fmt, BoolFormat) else ctype(fmt.bits)
 
     params = ", ".join(f"{port(v.format)} {v.name}" for v in kernel.inputs) or "void"
@@ -215,7 +217,7 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     ]
     names = {}
     for i, v in enumerate(kernel.inputs):
-        if bitint or isinstance(v.format, BoolFormat):
+        if bitint or isinstance(v.format, (BoolFormat, IndexFormat)):
             names[v] = v.name
             continue
         raw = f"({_uint(emitter.word)}){v.name}"
@@ -245,6 +247,10 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         emitter.compare,
     )
     result = names[kernel.output]
-    if not isinstance(out, BoolFormat) and not bitint and out.bits < emitter.word:
+    if (
+        not isinstance(out, (BoolFormat, IndexFormat))
+        and not bitint
+        and out.bits < emitter.word
+    ):
         result += f" & {_hex((1 << out.bits) - 1)}"
     return "\n".join([*lines, *emitter.lines, f"    return {result};", "}", ""])

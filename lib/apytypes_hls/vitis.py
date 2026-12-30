@@ -9,6 +9,7 @@ from .ir import (
     FixedFormat,
     FloatFormat,
     Format,
+    IndexFormat,
     Kernel,
     Operation,
 )
@@ -35,6 +36,8 @@ _OVERFLOW = {"WRAP": "AP_WRAP", "SAT": "AP_SAT"}
 
 
 def _type(fmt: Format, *modes: str) -> str:
+    if isinstance(fmt, IndexFormat):
+        return "long long"
     if isinstance(fmt, BoolFormat):
         return "bool"
     if isinstance(fmt, FloatFormat):

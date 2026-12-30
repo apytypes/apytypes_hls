@@ -1,10 +1,11 @@
-"""Lower signed fixed-point and Boolean kernels directly to Google XLS IR."""
+"""Lower signed fixed-point, integer and Boolean kernels to Google XLS IR."""
 
 from dataclasses import dataclass
 
 from ._fixed_common import check_saturation, integer_rounding
 from .ir import (
     BoolFormat,
+    CheckBound,
     Comparison,
     CompileError,
     FloatFormat,
@@ -238,6 +239,8 @@ class _Emitter:
 
     def block(self, operations: tuple[Instruction, ...]) -> None:
         for op in operations:
+            if isinstance(op, CheckBound):
+                continue  # Replay-only assertion, not a hardware operation.
             if isinstance(op, Operation):
                 self.values[op.result] = self.scalar(op)
             elif isinstance(op, If):

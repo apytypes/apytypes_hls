@@ -5,7 +5,7 @@ What the compiler accepts
 -------------------------
 
 Write a function with named scalar inputs and a single
-:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat` or Boolean result.
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat`, Boolean or integer result.
 Local assignments, unary signs, ``+``, ``-``,
 ``*``, ``/`` and ``.cast()`` work for both numeric families. Python
 numbers in binary expressions convert to the other operand's format first.
@@ -18,6 +18,33 @@ whereas a shift by another scalar input depends on runtime data.
 Arbitrary helper calls, arrays and stochastic rounding
 are not supported. A :class:`~apytypes_hls.CompileError` identifies the
 offending source location when available.
+
+Integer ports and static parameters
+-----------------------------------
+
+Use :class:`~apytypes_hls.IndexFormat` with inclusive lower and upper
+bounds, or the type ``int`` for a signed 32-bit input. Supply a Python
+integer at replay, not a Boolean or a raw bit pattern. The compiler
+infers integer result bounds and does not wrap at the input width.
+
+.. code-block:: python
+
+   FRAC = 4
+
+   def offset(x, n, width):
+       return (x + n).cast(int_bits=width, frac_bits=FRAC)
+
+   fmt = hls.FixedFormat(6, 4)
+   kernel = hls.compile(offset, inputs={"x": fmt, "n": hls.IndexFormat(-4, 3)},
+                        static={"width": 5})
+   result = kernel.evaluate(x=fmt.from_float(1.5), n=-2)
+
+Only ``x`` and ``n`` are ports. The compiler binds ``width`` and reads the
+module constant ``FRAC`` when compiling. Recompile to change either one.
+Use ``static`` for integer parameters rather than putting an integer sample
+in ``inputs``. A runtime integer cannot set a cast width. To select between
+several fixed casts at runtime, branch on the integer and let the results
+widen at the join.
 
 Branches and bounded loops
 --------------------------
@@ -90,9 +117,10 @@ bounds 0 through 1023. Integer addition, subtraction, multiplication,
 floor division, remainder, bitwise operations and constant shifts use
 Python integer semantics. In arithmetic with an APyTypes scalar, the index
 converts to that scalar's format first. Comparisons use the full integer
-instead. Index values are internal, not kernel ports. The C and C++
-exporters require index intermediates to fit in signed 64 bits. The
-combinational XLS exporter expands loops when emitting XLS IR.
+instead. C and C++ use signed ``long long`` carriers and require integer
+ports and intermediates to fit in signed 64 bits. XLS uses the inferred
+two's-complement width and expands loops when emitting XLS IR. Replay
+checks the declared input bounds; hardware callers must respect them.
 
 The compiler still specializes iterations when an index determines a
 cast width, a fixed-point shift distance or a nested range bound, or
@@ -105,7 +133,44 @@ To group iterations, use :func:`apytypes_hls.range` with a positive integer
 Python. For a stable loop the compiler repeats three copies of the body
 twice and emits the final iteration separately. It does not reassociate
 the arithmetic. :meth:`~apytypes_hls.Kernel.operation_counts` counts those
-four copies, not seven executions. Dynamic bounds and ``while`` are unsupported.
+four copies, not seven executions.
+
+Runtime loop bounds
+~~~~~~~~~~~~~~~~~~~
+
+For a runtime start or stop, use ``hls.range`` with a static
+``max_tripcount``. It caps the number of iterations, not the stop value.
+Python and hardware both take the first few elements of the original
+range, up to that cap. Bounds are evaluated once on entry. The step must
+be a nonzero static integer and can be negative.
+
+.. code-block:: python
+
+   def ramp_until(x, n):
+       for i in hls.range(n, max_tripcount=64, unroll=3):
+           x = (x + i).cast(8, 4)
+       return x
+
+For a condition that changes during iteration, wrap exactly one ``while``
+loop in :func:`~apytypes_hls.max_iterations`. A zero-trip loop leaves
+existing bindings unchanged. Initialize any locals needed after the loop
+before entering it.
+
+.. code-block:: python
+
+   def countdown(n):
+       with hls.max_iterations(64):
+           while n > 0:
+               n -= 1
+       return n
+
+   kernel = hls.compile(countdown, inputs={"n": hls.IndexFormat(0, 64)})
+
+Unlike the range cap, this bound is a **promise** that the loop terminates
+within that many iterations. The context does not interrupt ordinary
+Python. Replay raises ``ValueError`` if another iteration would be needed.
+Synthesized hardware executes at most the specified number of iterations;
+it has no exception output. Only inputs satisfying the promise are valid.
 
 Loop exits
 ~~~~~~~~~~
