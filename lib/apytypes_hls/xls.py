@@ -9,6 +9,7 @@ from .ir import (
     CompileError,
     FloatFormat,
     If,
+    IndexFormat,
     Instruction,
     Kernel,
     Operation,
@@ -106,6 +107,12 @@ class _Emitter:
         boolean = isinstance(a.format, BoolFormat)
         if boolean:
             x, y = self.values[a], self.values[b]
+        elif isinstance(a.format, IndexFormat):
+            width = max(a.format.bits, b.format.bits)
+            x, y = (
+                self.resize(self.values[a], width),
+                self.resize(self.values[b], width),
+            )
         else:
             frac = max(a.format.frac_bits, b.format.frac_bits)
             width = max(a.format.int_bits, b.format.int_bits) + frac
@@ -171,16 +178,48 @@ class _Emitter:
         maximum = self.literal(dst.bits, limit - 1)
         return self.select(fits, result, self.select(negative, minimum, maximum))
 
+    def index(self, op: Operation) -> _Bits:
+        width = op.result.format.bits
+        code = op.opcode
+        if code == "iconst":
+            return self.literal(width, op.immediate % (1 << width))
+        if code == "icast":
+            return self.resize(self.values[op.operands[0]], width)
+        if code not in ("ifloordiv", "imod"):
+            # Low bits suffice even when interval inference narrows the result.
+            a, b = (self.resize(self.values[v], width) for v in op.operands)
+            name = "smul" if code == "imul" else code[1:]
+            return self.node(width, f"{name}({a}, {b})")
+
+        # Keep the full operands and leave room for signed min / -1.
+        n = max(v.format.bits for v in op.operands) + 1
+        a, b = (self.resize(self.values[v], n) for v in op.operands)
+        rem = self.node(n, f"smod({a}, {b})")
+        different = self.node(
+            1, f"xor({self.slice(a, n - 1, 1)}, {self.slice(b, n - 1, 1)})"
+        )
+        nonzero = self.node(1, f"or_reduce({rem})")
+        adjust = self.node(1, f"and({different}, {nonzero})")
+        if code == "imod":
+            result = self.select(adjust, self.node(n, f"add({rem}, {b})"), rem)
+        else:
+            quotient = self.node(n, f"sdiv({a}, {b})")
+            correction = self.node(n, f"zero_ext({adjust}, new_bit_count={n})")
+            result = self.node(n, f"sub({quotient}, {correction})")
+        return self.resize(result, width)
+
     def scalar(self, op: Operation) -> _Bits:
         fmt = op.result.format
+        if isinstance(fmt, IndexFormat):
+            return self.index(op)
         if isinstance(fmt, FloatFormat):
             raise CompileError("XLS does not support floating point", op.location)
         code = op.opcode
         if code == "const":
             return self.literal(fmt.bits, op.immediate)
         x = self.values[op.operands[0]]
-        if code in ("pos", "shl", "shr"):
-            # APyFixed shifts move only the binary point.
+        if code in ("pos", "shl", "shr", "from_index"):
+            # Shifts and exact index conversions only change the binary point.
             return x
         if code == "cast":
             return self.cast(op, x)
@@ -215,7 +254,13 @@ class _Emitter:
             else:
                 # Snapshot all yields before rebinding arguments, including swaps.
                 outputs = [self.values[v] for v in op.initial]
-                for _ in range(op.trip_count):
+                for iteration in range(op.trip_count):
+                    if op.induction is not None:
+                        width = op.induction.format.bits
+                        index = op.start + iteration * op.step
+                        self.values[op.induction] = self.literal(
+                            width, index % (1 << width)
+                        )
                     self.values.update(zip(op.arguments, outputs))
                     self.block(op.body.operations)
                     outputs = [self.values[v] for v in op.body.outputs]

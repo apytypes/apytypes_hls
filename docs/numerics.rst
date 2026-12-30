@@ -75,11 +75,30 @@ which can affect their precision and rounding. To compare raw bits with
 Python, use the same explicit casts in the reference at each join.
 
 Use ``for i in range(start, stop, step)`` with static integers and a nonzero
-step. Python's one- and two-argument forms also work. Stable loop-carried
-values stay in a loop. The compiler specializes individual iterations when
-the body uses the index or changes the format of a carried value. For
-example, ``acc += x`` can widen on every step. Cast in the loop if you
-intend to round or wrap on each step. The compiler never inserts that cast.
+step. Python's one- and two-argument forms also work. When loop-carried
+formats stay the same, the compiler can keep the index in a single loop:
+
+.. code-block:: python
+
+   def ramp(x):  # x has format FixedFormat(16, 8)
+       for i in range(1024):
+           x = (x + (2 * i - 1)).cast(16, 8)
+       return x
+
+The IR represents ``i`` as :class:`~apytypes_hls.IndexFormat` with inclusive
+bounds 0 through 1023. Integer addition, subtraction, multiplication,
+floor division, remainder, bitwise operations and constant shifts use
+Python integer semantics. In arithmetic with an APyTypes scalar, the index
+converts to that scalar's format first. Comparisons use the full integer
+instead. Index values are internal, not kernel ports. The C and C++
+exporters require index intermediates to fit in signed 64 bits. The
+combinational XLS exporter expands loops when emitting XLS IR.
+
+The compiler still specializes iterations when an index determines a
+cast width, a fixed-point shift distance or a nested range bound, or
+when a carried format changes. For example, ``acc += x`` can widen on
+every step. Cast in the loop if you intend to round or wrap on each step.
+The compiler never inserts that accumulator cast.
 
 To group iterations, use :func:`apytypes_hls.range` with a positive integer
 ``unroll``. For example, ``hls.range(7, unroll=3)`` runs seven iterations in

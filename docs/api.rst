@@ -36,6 +36,9 @@ Compiled kernel
 Graph inspection
 ----------------
 
+.. autoclass:: IndexFormat
+   :members:
+
 .. autoclass:: Value
 
 .. autoclass:: Operation

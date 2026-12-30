@@ -168,8 +168,9 @@ kernel.print_ir()
 Ordinary `range` works with static integer bounds and steps. Here
 `hls.range` runs like Python `range`, but the compiler emits two groups
 of three iterations followed by one remaining iteration. Every cast
-stays in order. Loops that use the index or change accumulator widths
-are expanded at compile time rather than silently narrowing results.
+stays in order. Index arithmetic and comparisons can stay inside the
+loop. The compiler expands iterations when a carried format changes or
+an index must be static, for example in a fixed-point shift or cast width.
 
 ## Choosing an exporter
 

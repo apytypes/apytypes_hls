@@ -75,7 +75,9 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                 [f"{decl};", f"    {name}.set_slc(0, {args[0]}.slc<{fmt.bits}>(0));"]
             )
             return
-        if op.opcode in _BINARY:
+        if op.opcode == "from_index":
+            expr = f"{_type(fmt)}({args[0]})"
+        elif op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("pos", "neg"):
             expr = ("-" if op.opcode == "neg" else "") + args[0]

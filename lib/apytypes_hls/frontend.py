@@ -25,6 +25,7 @@ from .directives import range as hls_range
 from .ir import (
     ARITHMETIC,
     COMPARISONS,
+    INDEX_ARITHMETIC,
     BoolFormat,
     Comparison,
     CompileError,
@@ -33,6 +34,7 @@ from .ir import (
     For,
     Format,
     If,
+    IndexFormat,
     Instruction,
     Kernel,
     Operation,
@@ -60,11 +62,51 @@ _BINARY = {
     ast.LShift: "shl",
     ast.RShift: "shr",
 }
+_INDEX_BINARY = {
+    ast.Add: "iadd",
+    ast.Sub: "isub",
+    ast.Mult: "imul",
+    ast.FloorDiv: "ifloordiv",
+    ast.Mod: "imod",
+    ast.BitAnd: "iand",
+    ast.BitOr: "ior",
+    ast.BitXor: "ixor",
+}
 _STATIC = {
     ast.FloorDiv: operator.floordiv,
     ast.Mod: operator.mod,
     ast.Pow: operator.pow,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
 }
+
+
+def _index(value):
+    return isinstance(value, Value) and isinstance(value.format, IndexFormat)
+
+
+def _index_bounds(code, a, b):
+    """Conservative interval for an operation on two bounded integers."""
+    if code == "imod":
+        return (
+            IndexFormat(0, b.upper - 1) if b.lower > 0 else IndexFormat(b.lower + 1, 0)
+        )
+    if code in ("iand", "ior", "ixor"):
+        if code == "iand" and max(a.lower, b.lower) >= 0:
+            return IndexFormat(0, min(f.upper for f in (a, b) if f.lower >= 0))
+        limit = 1 << (max(a.bits, b.bits) - 1)
+        return IndexFormat(0 if min(a.lower, b.lower) >= 0 else -limit, limit - 1)
+    # Products and quotients (with a divisor interval excluding zero)
+    # attain their extrema at the corners, as do sums and differences.
+    corners = [
+        INDEX_ARITHMETIC[code](x, y)
+        for x in (a.lower, a.upper)
+        for y in (b.lower, b.upper)
+    ]
+    return IndexFormat(min(corners), max(corners))
+
+
 _FLOAT_CONSTRUCTORS = {
     "from_float": APyFloat.from_float,
     "from_number": APyFloat.from_number,
@@ -84,6 +126,12 @@ _CONSTRUCTORS = (
     APyFixed.from_float,
     APyFloat,
     *_FLOAT_CONSTRUCTORS.values(),
+)
+_INDEX_CONSTRUCTORS = (
+    APyFixed,
+    APyFixed.from_float,
+    APyFloat.from_float,
+    APyFloat.from_number,
 )
 _SYMBOLS = (
     *_CONSTRUCTORS,
@@ -232,7 +280,7 @@ def compile(
         float_quantization,
     )
     result = frontend.block(definition.body)
-    if not isinstance(result, Value):
+    if not isinstance(result, Value) or _index(result):
         raise frontend.error(
             definition, "expected an APyFixed, APyFloat or bool return value"
         )
@@ -289,6 +337,56 @@ class _Frontend(ast.NodeVisitor):
 
     def constant(self, node, value):
         return self.emit(node, "const", (), value, immediate=value.to_bits())
+
+    def index_operand(self, node, value, ops):
+        if _index(value):
+            return value
+        if type(value) is not int:
+            raise self.error(node, "expected an integer index")
+        result = self.fresh(IndexFormat(value, value))
+        ops.append(
+            Operation("iconst", (), result, self.location(node), immediate=value)
+        )
+        return result
+
+    def index_binary(self, node, code, left, right):
+        a = self.index_operand(node, left, self.ops)
+        b = self.index_operand(node, right, self.ops)
+        if code in ("ifloordiv", "imod") and b.format.lower <= 0 <= b.format.upper:
+            raise self.error(node, "index divisor may be zero")
+        result = self.fresh(_index_bounds(code, a.format, b.format))
+        self.ops.append(Operation(code, (a, b), result, self.location(node)))
+        return result
+
+    def from_index(self, node, index, fmt, *, exact=False):
+        """Arithmetic converts like a Python integer; comparisons must not wrap."""
+        if isinstance(fmt, FixedFormat):
+            # First represent the signed integer exactly, then use the same
+            # truncation and wrap as APyFixed.from_float(int, ...).
+            source = FixedFormat(index.format.bits, 0)
+            value = self.emit(node, "from_index", (index,), source.from_bits(0))
+            if exact or source == fmt:
+                return value
+            return self.cast(
+                node,
+                value,
+                fmt.int_bits,
+                fmt.frac_bits,
+                QuantizationMode.TRN,
+                OverflowMode.WRAP,
+            )
+        if exact:
+            # A rounded threshold could reverse a comparison.
+            magnitude = max(abs(index.format.lower), abs(index.format.upper))
+            if (
+                magnitude.bit_length() > fmt.man_bits + 1
+                or magnitude.bit_length() - 1 > (1 << fmt.exp_bits) - 2 - fmt.bias
+            ):
+                # Like exact_literal, widen only the comparison operand.
+                if magnitude.bit_length() > 53:
+                    raise self.error(node, "inexact floating-point index threshold")
+                fmt = FloatFormat(11, 52)
+        return self.emit(node, "from_index", (index,), fmt.from_bits(0))
 
     def block(self, statements):
         for i, stmt in enumerate(statements):
@@ -379,6 +477,17 @@ class _Frontend(ast.NodeVisitor):
             return Comparison(left, symbol, right)
         if type(left) in (int, float) and type(right) in (int, float):
             return COMPARISONS[symbol](left, right)
+        if _index(left) or _index(right):
+            if _index(left) and isinstance(right, Value) and not _index(right):
+                left = self.from_index(lhs, left, right.format, exact=True)
+            elif _index(right) and isinstance(left, Value) and not _index(left):
+                right = self.from_index(rhs, right, left.format, exact=True)
+            else:
+                return Comparison(
+                    self.index_operand(lhs, left, self.ops),
+                    symbol,
+                    self.index_operand(rhs, right, self.ops),
+                )
         if isinstance(left, Value) and type(right) in (int, float):
             right = self.constant(rhs, self.exact_literal(rhs, right, left.format))
         elif isinstance(right, Value) and type(left) in (int, float):
@@ -391,6 +500,8 @@ class _Frontend(ast.NodeVisitor):
 
     def condition(self, node, *, logical=False):
         test = self.visit(node)
+        if _index(test) and not logical:
+            return Comparison(test, "!=", self.index_operand(node, 0, self.ops))
         if not self.is_boolean(test) and (logical or type(test) not in (int, float)):
             raise self.error(
                 node, "expected a Boolean or an explicit scalar comparison"
@@ -419,17 +530,19 @@ class _Frontend(ast.NodeVisitor):
 
     def capture(self, env, run):
         """Compile a region with isolated bindings but globally unique SSA names."""
-        outer = self.env, self.ops
+        outer = self.env, self.ops, self.policy, self.float_mode
         self.env, self.ops = env.copy(), []
         try:
             result = run()
             return self.ops, self.env, result
         finally:
-            self.env, self.ops = outer
+            self.env, self.ops, self.policy, self.float_mode = outer
 
     def join_format(self, node, a, b):
         if a == b:
             return a
+        if isinstance(a, IndexFormat) and isinstance(b, IndexFormat):
+            return IndexFormat(min(a.lower, b.lower), max(a.upper, b.upper))
         if isinstance(a, FixedFormat) and isinstance(b, FixedFormat):
             return FixedFormat(
                 max(a.int_bits, b.int_bits), max(a.frac_bits, b.frac_bits)
@@ -457,7 +570,9 @@ class _Frontend(ast.NodeVisitor):
             if value.format == fmt:
                 return value
             result = self.fresh(fmt)
-            if isinstance(fmt, FixedFormat):
+            if isinstance(fmt, IndexFormat):
+                op = Operation("icast", (value,), result, loc)
+            elif isinstance(fmt, FixedFormat):
                 op = Operation(
                     "cast",
                     (value,),
@@ -479,6 +594,9 @@ class _Frontend(ast.NodeVisitor):
 
         left, right, results = [], [], []
         for a, b in pairs:
+            if _index(a) or _index(b) or (type(a) is int and type(b) is int):
+                a = self.index_operand(node, a, yes)
+                b = self.index_operand(node, b, no)
             if self.is_boolean(a) or self.is_boolean(b):
                 if not (self.is_boolean(a) and self.is_boolean(b)):
                     raise self.error(
@@ -576,29 +694,51 @@ class _Frontend(ast.NodeVisitor):
         }
         indexed = any(isinstance(n, ast.Name) and n.id == target for n in nodes)
         groups, remainder = divmod(len(indices), factor)
-        if not indexed and groups > 1:
+        if groups > 1 and target not in names:
             checkpoint = self.next_id
-            if self.repeat(node, names, groups, factor):
+            try:
+                repeated = self.repeat(node, names, groups, factor, indices, indexed)
+            except CompileError:
+                # With a symbolic index we visit both arms, even when e.g.
+                # the first iteration initializes a local used on later ones.
+                # Retry concrete iterations before reporting a source error.
+                if not indexed:
+                    raise
+                repeated = False
+            if repeated:
                 self.env[target] = indices[-1]
                 indices = indices[len(indices) - remainder :]
             else:
                 # Discard names allocated by the speculative group.
                 self.next_id = checkpoint
-        # Index-dependent operations (including format expressions) and
-        # changing widths need a distinct specialization per iteration.
+        # Static-only uses (such as format expressions) and changing widths
+        # need a distinct specialization per iteration. Also emit any tail.
         for i in indices:
             self.env[target] = i
             self.block(node.body)
 
-    def repeat(self, node, names, groups, factor):
+    def repeat(self, node, names, groups, factor, indices, indexed):
         env = self.env.copy()
         carried = [k for k, v in env.items() if k in names and isinstance(v, Value)]
         initial = tuple(env[k] for k in carried)
         arguments = tuple(self.fresh(v.format) for v in initial)
         env.update(zip(carried, arguments))
+        start, step = indices.start, indices.step * factor
+        induction = None
+        if indexed:
+            last = start + (groups - 1) * step
+            induction = self.fresh(IndexFormat(min(start, last), max(start, last)))
 
         def group():
-            for _ in range(factor):
+            for lane in range(factor):
+                if induction is not None:
+                    self.env[node.target.id] = (
+                        induction
+                        if lane == 0
+                        else self.index_binary(
+                            node.target, "iadd", induction, lane * indices.step
+                        )
+                    )
                 self.block(node.body)
 
         ops, end, _ = self.capture(env, group)
@@ -611,16 +751,41 @@ class _Frontend(ast.NodeVisitor):
                 return False
         outputs = carried.copy()
         constants = {}
+        # A local computed only from the induction variable is still static
+        # after the loop. Recover it from the final group without expanding
+        # any iterations, so it can e.g. determine a later shift distance.
+        final = {}
+        if induction is not None:
+            final[induction] = last
+            for op in ops:
+                if (
+                    isinstance(op, Operation)
+                    and _index(op.result)
+                    and all(v in final for v in op.operands)
+                ):
+                    final[op.result] = op.evaluate(*(final[v] for v in op.operands))
         for name, value in end.items():
             if name in names and name not in env:
-                if isinstance(value, Value):
+                if _index(value) and value in final:
+                    constants[name] = final[value]
+                elif isinstance(value, Value):
                     outputs.append(name)
                 else:
                     constants[name] = value
         body = Region(tuple(ops), tuple(end[k] for k in outputs))
         results = tuple(self.fresh(v.format) for v in body.outputs)
         self.ops.append(
-            For(groups, initial, arguments, body, results, self.location(node))
+            For(
+                groups,
+                initial,
+                arguments,
+                body,
+                results,
+                self.location(node),
+                induction,
+                start,
+                step,
+            )
         )
         self.env.update(constants)
         self.env.update(zip(outputs, results))
@@ -712,7 +877,7 @@ class _Frontend(ast.NodeVisitor):
         base = self.visit(node.value)
         if base is sys.modules[__package__] and node.attr == "range":
             return hls_range
-        if isinstance(base, Value) and not self.is_boolean(base):
+        if isinstance(base, Value) and not self.is_boolean(base) and not _index(base):
             fields = (
                 ("exp_bits", "man_bits", "bias")
                 if isinstance(base.format, FloatFormat)
@@ -746,10 +911,21 @@ class _Frontend(ast.NodeVisitor):
                 return not value
             operand = self.boolean_value(node.operand, value, self.ops)
             return self.emit(node, "not", (operand,), False)
+        if isinstance(node.op, ast.Invert):
+            value = self.visit(node.operand)
+            if _index(value):
+                return self.index_binary(node, "ixor", value, -1)
+            if type(value) is int:
+                return ~value
+            raise self.error(node, "expected an integer index")
         opcode = {ast.USub: "neg", ast.UAdd: "pos"}.get(type(node.op))
         if not opcode:
             raise self.error(node, "unsupported unary operator")
         value = self.visit(node.operand)
+        if _index(value):
+            return (
+                value if opcode == "pos" else self.index_binary(node, "isub", 0, value)
+            )
         if self.is_boolean(value):
             raise self.error(node, "Boolean arithmetic is not supported")
         if isinstance(value, Value):
@@ -768,6 +944,22 @@ class _Frontend(ast.NodeVisitor):
         if self.is_boolean(left) or self.is_boolean(right):
             raise self.error(node, "Boolean arithmetic is not supported")
         opcode = _BINARY.get(type(node.op))
+        if _index(left) or _index(right):
+            if opcode in ("shl", "shr"):
+                if not _index(left) or type(right) is not int:
+                    raise self.error(node, "shift distance must be static")
+                return self.index_binary(
+                    node, "imul" if opcode == "shl" else "ifloordiv", left, 1 << right
+                )
+            if _index(left) and isinstance(right, Value) and not _index(right):
+                left = self.from_index(node, left, right.format)
+            elif _index(right) and isinstance(left, Value) and not _index(left):
+                right = self.from_index(node, right, left.format)
+            else:
+                code = _INDEX_BINARY.get(type(node.op))
+                if not code:
+                    raise self.error(node, "unsupported index arithmetic")
+                return self.index_binary(node, code, left, right)
         if type(left) in (int, float) and type(right) in (int, float):
             fn = _STATIC.get(type(node.op)) or ARITHMETIC.get(opcode)
             if fn:
@@ -825,10 +1017,32 @@ class _Frontend(ast.NodeVisitor):
         callee = self.visit(node.func.value if cast else node.func)
         args = [self.visit(a) for a in node.args]
         kwargs = {kw.arg: self.visit(kw.value) for kw in node.keywords}
+        index = None
+        if any(callee is fn for fn in _INDEX_CONSTRUCTORS):
+            # Infer the layout with a zero prototype. Only the data argument
+            # can be symbolic; all format arguments must still be static.
+            key = "bit_pattern" if callee is APyFixed else "value"
+            if args and _index(args[0]):
+                index, args[0] = args[0], 0
+            elif not args and _index(kwargs.get(key)):
+                index, kwargs[key] = kwargs[key], 0
         if any(isinstance(v, (Value, Comparison)) for v in (*args, *kwargs.values())):
             raise self.error(node, "constructor and cast arguments must be static")
+        if index is not None:
+            fmt = scalar_format(callee(*args, **kwargs))
+            if callee is APyFixed and fmt.frac_bits:
+                # The constructor takes raw bits, not a numeric value.
+                raw = self.from_index(node, index, FixedFormat(fmt.bits, 0))
+                return self.emit(
+                    node, "shr", (raw,), fmt.from_bits(0), immediate=fmt.frac_bits
+                )
+            return self.from_index(node, index, fmt)
         if cast:
-            if not isinstance(callee, Value) or self.is_boolean(callee):
+            if (
+                not isinstance(callee, Value)
+                or self.is_boolean(callee)
+                or _index(callee)
+            ):
                 raise self.error(node, "a cast requires an APyFixed or APyFloat value")
             if node.func.attr in _FLOAT_CASTS:
                 if not isinstance(callee.format, FloatFormat):

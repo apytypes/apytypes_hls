@@ -138,8 +138,8 @@ def test_c_simulation(tmp_path):
         return x / y
 
     def feedback(x, y):
-        for _ in hls.range(5, unroll=2):
-            x = x + y if x < 0 else x - y
+        for i in hls.range(5, unroll=2):
+            x = x + y if x < i - 2 else x - y
         return x
 
     def select(x, y):

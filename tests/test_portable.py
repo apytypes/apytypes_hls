@@ -143,6 +143,14 @@ def _vectors():
                 acc = (acc - y).cast(3, 2, overflow=OverflowMode.SAT)
         return acc
 
+    def indexed(x, y):
+        for i in hls.range(7, -9, -2, unroll=3):
+            if y < i and i % 3 != 0:
+                x = (x + (i // -3)).cast(3, 2)
+            else:
+                x = (x - (i % -4)).cast(3, 2)
+        return x
+
     def swap(x, y):
         for _ in range(3):
             old = x
@@ -180,6 +188,7 @@ def _vectors():
         (repeated, F(3, 2), F(2, 3)),
         (tiny, F(1, 0), F(1, 0)),
         (controlled, F(3, 2), F(2, 3)),
+        (indexed, F(3, 2), F(2, 3)),
         (swap, F(2, 2), F(2, 2)),
     ]:
         kernel = hls.compile(fn, inputs={"x": a, "y": b})
@@ -345,10 +354,13 @@ def _xls_vectors():
 
     fmt = F(22, 18)
     kernel = hls.compile(wide_product, inputs={"x": fmt, "y": fmt})
-    yield kernel, [
-        ((x, y), (fmt.from_bits(x) * fmt.from_bits(y)).to_bits())
-        for x, y in product(_edges(fmt), repeat=2)
-    ]
+    yield (
+        kernel,
+        [
+            ((x, y), (fmt.from_bits(x) * fmt.from_bits(y)).to_bits())
+            for x, y in product(_edges(fmt), repeat=2)
+        ],
+    )
 
 
 def test_rtl_generation_xls(tmp_path):

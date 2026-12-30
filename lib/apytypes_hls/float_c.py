@@ -5,7 +5,7 @@ import math
 from apytypes import QuantizationMode
 
 from ._c_common import emit_block, temporary_prefix
-from .ir import BoolFormat, CompileError, FloatFormat, Kernel, Operation
+from .ir import BoolFormat, CompileError, FloatFormat, IndexFormat, Kernel, Operation
 
 _BINARY = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
 
@@ -25,9 +25,11 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
     # A wider result type must not silently widen an earlier product.
     rounding = None
     for op in kernel.scalar_operations():
-        if isinstance(op.result.format, BoolFormat):
+        if isinstance(op.result.format, (BoolFormat, IndexFormat)):
             continue
-        if op.result.format != fmt or any(v.format != fmt for v in op.operands):
+        if op.result.format != fmt or (
+            op.opcode != "from_index" and any(v.format != fmt for v in op.operands)
+        ):
             raise CompileError(
                 f"{target}: floating-point export requires one format throughout the kernel",
                 op.location,
@@ -82,6 +84,8 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
     def scalar(op, name, args):
         if op.opcode == "const":
             expr = _literal(op, ctype)
+        elif op.opcode == "from_index":
+            expr = f"({ctype}){args[0]}"
         elif op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("fpos", "fcast", "fneg"):

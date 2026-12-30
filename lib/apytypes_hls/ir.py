@@ -226,6 +226,32 @@ class BoolFormat:
         return "bool"
 
 
+@dataclass(frozen=True)
+class IndexFormat:
+    """Signed integer with inclusive bounds inferred from range and arithmetic.
+
+    Unlike a fixed-point value, an index uses Python integer arithmetic.
+    Its width describes sufficient storage, not a wrapping policy.
+    """
+
+    lower: int
+    upper: int
+
+    def __post_init__(self):
+        if type(self.lower) is not int or type(self.upper) is not int:
+            raise TypeError("index bounds must be integers")
+        if self.lower > self.upper:
+            raise ValueError("empty index interval")
+
+    @property
+    def bits(self) -> int:
+        """Minimum signed two's-complement width covering the interval."""
+        return 1 + max(0, ~self.lower, self.upper).bit_length()
+
+    def __str__(self):
+        return f"index<{self.lower},{self.upper}>"
+
+
 Scalar = APyFixed | APyFloat | bool
 Format = FixedFormat | FloatFormat | BoolFormat
 
@@ -247,12 +273,12 @@ class Value:
     ----------
     name : str
         Unique identifier within the kernel.
-    format : FixedFormat, FloatFormat or BoolFormat
+    format : FixedFormat, FloatFormat, BoolFormat or IndexFormat
         Numerical or logical representation of the value.
     """
 
     name: str
-    format: Format
+    format: Format | IndexFormat
 
     def __str__(self) -> str:
         return f"%{self.name}"
@@ -267,6 +293,17 @@ ARITHMETIC = {
     "pos": operator.pos,
     "shl": operator.lshift,
     "shr": operator.rshift,
+}
+
+INDEX_ARITHMETIC = {
+    "iadd": operator.add,
+    "isub": operator.sub,
+    "imul": operator.mul,
+    "ifloordiv": operator.floordiv,
+    "imod": operator.mod,
+    "iand": operator.and_,
+    "ior": operator.or_,
+    "ixor": operator.xor,
 }
 
 
@@ -293,7 +330,7 @@ class Operation:
     location : :class:`~apytypes_hls.SourceLocation`
         Expression that produced this instruction.
     immediate : int, optional
-        Raw constant bits or a signed shift distance.
+        Raw constant bits, a signed integer literal or a shift distance.
     quantization : :class:`~apytypes.QuantizationMode`, optional
         Effective rounding mode for arithmetic or conversion.
     overflow : :class:`~apytypes.OverflowMode`, optional
@@ -324,20 +361,28 @@ class Operation:
             return f"{self.opcode} {self.immediate}"
         return self.opcode
 
-    def evaluate(self, *args: Scalar) -> Scalar:
+    def evaluate(self, *args: Scalar | int) -> Scalar | int:
         """Apply this instruction in operand order.
 
         Parameters
         ----------
-        *args : APyFixed, APyFloat or bool
+        *args : APyFixed, APyFloat, bool or int
             One scalar per operand.
 
         Returns
         -------
-        APyFixed, APyFloat or bool
+        APyFixed, APyFloat, bool or int
             Result in the inferred format.
         """
         fmt = self.result.format
+        if isinstance(fmt, IndexFormat):
+            if self.opcode == "iconst":
+                return self.immediate
+            if self.opcode == "icast":
+                return args[0]
+            return INDEX_ARITHMETIC[self.opcode](*args)
+        if self.opcode == "from_index":
+            return fmt.from_float(args[0])
         if isinstance(fmt, BoolFormat):
             if self.opcode == "const":
                 return bool(self.immediate)
@@ -414,6 +459,8 @@ class For:
     Arguments start at the initial values. Each iteration rebinds them in
     parallel from the leading outputs. Any additional outputs are locals
     defined in the loop, available after the final iteration.
+    If present, the induction value is start + iteration * step. For grouped
+    iterations this is the first index in the group and step is the group stride.
     """
 
     trip_count: int
@@ -422,6 +469,9 @@ class For:
     body: Region
     results: tuple[Value, ...]
     location: SourceLocation
+    induction: Value | None = None
+    start: int = 0
+    step: int = 1
     opcode = "for"
 
 
@@ -454,7 +504,10 @@ def _print_block(ops, indent):
             regions = (op.then_body, op.else_body)
         else:
             args = ", ".join(f"{a} = {v}" for a, v in zip(op.arguments, op.initial))
-            yield f"{indent}{lhs}for {op.trip_count} iter_args({args}) {{"
+            index = ""
+            if op.induction is not None:
+                index = f" {op.induction}: {op.induction.format} = {op.start} step {op.step}"
+            yield f"{indent}{lhs}for {op.trip_count}{index} iter_args({args}) {{"
             regions = (op.body,)
         for i, region in enumerate(regions):
             if i:
@@ -483,7 +536,9 @@ def _execute(ops, values):
             outputs = [values[v] for v in region.outputs]
         else:
             outputs = [values[v] for v in op.initial]
-            for _ in range(op.trip_count):
+            for iteration in range(op.trip_count):
+                if op.induction is not None:
+                    values[op.induction] = op.start + iteration * op.step
                 values.update(zip(op.arguments, outputs))
                 _execute(op.body.operations, values)
                 outputs = [values[v] for v in op.body.outputs]
@@ -575,6 +630,12 @@ class Kernel:
                 regions = [("then", op.then_body), ("else", op.else_body)]
             else:
                 lines.append(f'  "{control}" [shape=box, label="for {op.trip_count}"];')
+                if op.induction is not None:
+                    v = op.induction
+                    lines.append(f'  "{v}" [label="{v} : {v.format}"];')
+                    lines.append(
+                        f'  "{control}" -> "{v}" [label="start {op.start}, step {op.step}"];'
+                    )
                 for arg, init, src in zip(op.arguments, op.initial, op.body.outputs):
                     lines.append(f'  "{init}" -> "{arg}" [label="init"];')
                     lines.append(f'  "{src}" -> "{arg}" [label="next"];')

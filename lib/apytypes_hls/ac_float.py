@@ -2,7 +2,15 @@
 
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, temporary_prefix
-from .ir import BoolFormat, CompileError, FloatFormat, Format, Kernel, Operation
+from .ir import (
+    BoolFormat,
+    CompileError,
+    FloatFormat,
+    Format,
+    IndexFormat,
+    Kernel,
+    Operation,
+)
 
 
 def _type(fmt: Format, op: Operation | None = None) -> str:
@@ -52,7 +60,9 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit ac_float operations with one destination rounding per IR result."""
     prefix = temporary_prefix(kernel, reserved=RESERVED | {"ac_float"})
     types = {
-        op.result: _type(op.result.format, op) for op in kernel.scalar_operations()
+        op.result: _type(op.result.format, op)
+        for op in kernel.scalar_operations()
+        if not isinstance(op.result.format, IndexFormat)
     }
     types.update((v, _type(v.format)) for v in kernel.inputs)
     params = ", ".join(f"{types[v]} {v.name}" for v in kernel.inputs)
@@ -82,7 +92,9 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
             lines.append(f"    {decl};")
             lines.append(f"    {name}.{op.opcode[1:]}({args[0]}, {args[1]});")
             return
-        if op.opcode == "fmul":
+        if op.opcode == "from_index":
+            expr = f"{types[op.result]}({args[0]})"
+        elif op.opcode == "fmul":
             expr = f"{args[0]} * {args[1]}"
         elif op.opcode == "fdiv":
             # AC division truncates to the numerator's fractional width.

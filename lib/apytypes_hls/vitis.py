@@ -113,7 +113,7 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
                 for arg, operand in zip(args, op.operands)
             )
             expr = f"{left} {_FLOAT_BINARY[op.opcode]} {right}"
-        elif op.opcode == "fcast":
+        elif op.opcode in ("fcast", "from_index"):
             expr = f"{_type(fmt)}({args[0]})"
         elif op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"

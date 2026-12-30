@@ -85,8 +85,8 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
         return (-x - 0.125) / (+y)
 
     def feedback(x, y):
-        for _ in hls.range(5, unroll=2):
-            x = x - y if x > 0 else x + y
+        for i in hls.range(5, unroll=2):
+            x = x - y if x > i - 2 else x + i
         return x
 
     def enabled(x, flag):

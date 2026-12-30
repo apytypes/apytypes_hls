@@ -6,6 +6,7 @@ from .ir import (
     CompileError,
     FloatFormat,
     If,
+    IndexFormat,
     Kernel,
     Operation,
     Value,
@@ -54,20 +55,59 @@ def _comparison(condition, names, location):
     return f"{a} {condition.symbol} {b}"
 
 
+_INDEX_SYMBOLS = {
+    "iadd": "+",
+    "isub": "-",
+    "imul": "*",
+    "iand": "&",
+    "ior": "|",
+    "ixor": "^",
+}
+
+
+def _integer(n, location):
+    if not -(1 << 63) <= n < 1 << 63:
+        raise CompileError("C/C++ index exceeds signed 64-bit range", location)
+    if n == -(1 << 63):
+        return "(-9223372036854775807LL - 1LL)"
+    return f"{n}LL"
+
+
+def _index_expr(op, names):
+    if op.opcode == "iconst":
+        return _integer(op.immediate, op.location)
+    if op.opcode == "icast":
+        return names[op.operands[0]]
+    a, b = (names[v] for v in op.operands)
+    if op.opcode in _INDEX_SYMBOLS:
+        return f"{a} {_INDEX_SYMBOLS[op.opcode]} {b}"
+    # C truncates division toward zero. Python floors, so a nonzero
+    # remainder with the wrong sign needs one correction.
+    rem = f"({a} % {b})"
+    adjust = f"({rem} != 0 && (({a} < 0) != ({b} < 0)))"
+    if op.opcode == "ifloordiv":
+        return f"{a} / {b} - {adjust}"
+    # LLONG_MIN % -1 is undefined even though the remainder is zero.
+    return f"{b} == -1 ? 0 : {rem} + ({adjust} ? {b} : 0)"
+
+
 def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison):
     """Share control and parallel assignments; delegate numeric code to the target."""
 
     def predicate(test, location):
         if isinstance(test, Value):
             return names[test]
-        if isinstance(test.left.format, BoolFormat):
+        if isinstance(test.left.format, (BoolFormat, IndexFormat)):
             return _comparison(test, names, location)
         return compare(test, names, location)
 
     def declare(v, init=""):
         names[v] = prefix + v.name
         suffix = f" = {init}" if init else ""
-        kind = "bool" if isinstance(v.format, BoolFormat) else ctype(v)
+        if isinstance(v.format, IndexFormat):
+            kind = "long long"
+        else:
+            kind = "bool" if isinstance(v.format, BoolFormat) else ctype(v)
         lines.append(f"    {kind} {names[v]}{suffix};")
 
     def boolean_expr(op):
@@ -78,8 +118,15 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
         a, b = op.operands
         return predicate(Comparison(a, op.opcode, b), op.location)
 
-    def region(body, results, arguments=()):
+    def region(body, results, arguments=(), loop=None, counter=None):
         start = len(lines)
+        if loop is not None and loop.induction is not None:
+            # Use a normalized trip counter even for descending ranges.
+            base = _integer(loop.start, loop.location)
+            stride = _integer(loop.step, loop.location)
+            _integer((loop.trip_count - 1) * loop.step, loop.location)
+            _integer(loop.start + (loop.trip_count - 1) * loop.step, loop.location)
+            declare(loop.induction, f"{base} + (long long){counter} * {stride}")
         # Snapshot all arguments before writing any result (e.g. swaps).
         for arg, v in zip(arguments, results):
             declare(arg, names[v])
@@ -92,6 +139,13 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
     def block(ops):
         for op in ops:
             if isinstance(op, Operation):
+                if isinstance(op.result.format, IndexFormat):
+                    if op.result.format.bits > 64:
+                        raise CompileError(
+                            "C/C++ index exceeds signed 64-bit range", op.location
+                        )
+                    declare(op.result, _index_expr(op, names))
+                    continue
                 if isinstance(op.result.format, BoolFormat):
                     declare(op.result, boolean_expr(op))
                     continue
@@ -114,7 +168,7 @@ def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison)
                     f"    for (unsigned long long {counter} = 0; "
                     f"{counter} < {op.trip_count}ULL; ++{counter}) {{"
                 )
-                region(op.body, op.results, op.arguments)
+                region(op.body, op.results, op.arguments, op, counter)
                 lines.append("    }")
 
     block(kernel.operations)

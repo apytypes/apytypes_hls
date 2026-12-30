@@ -2,7 +2,7 @@
 
 from ._c_common import emit_block, temporary_prefix
 from ._fixed_common import integer_rounding
-from .ir import BoolFormat, CompileError, FloatFormat, Kernel, Operation
+from .ir import BoolFormat, CompileError, FloatFormat, IndexFormat, Kernel, Operation
 
 
 def _uint(bits: int) -> str:
@@ -182,6 +182,8 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         *((v, None) for v in kernel.inputs),
         *((op.result, op.location) for op in kernel.scalar_operations()),
     ]:
+        if isinstance(value.format, IndexFormat):
+            continue
         if isinstance(value.format, FloatFormat):
             raise CompileError(
                 f"{target}: no bit-exact floating-point lowering for {value}", loc
@@ -221,7 +223,11 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         names[v] = emitter.let(f"{prefix}in{i}", expr, f"{v.name}: {v.format}")
 
     def scalar(op, name, args):
-        expr = emitter.expression(op, name, args)
+        # from_index first produces an exact Q(bits,0) integer. Assignment
+        # to an unsigned carrier gives its two's-complement representation.
+        expr = (
+            args[0] if op.opcode == "from_index" else emitter.expression(op, name, args)
+        )
         emitter.let(
             name,
             expr,

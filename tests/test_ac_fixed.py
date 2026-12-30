@@ -106,9 +106,9 @@ def test_saturation_after_scaling():
 )
 def test_c_simulation(tmp_path):
     def feedback(x, y):
-        for _ in hls.range(5, unroll=2):
-            if x < y:
-                x = (x + y).cast(2, 2)
+        for i in hls.range(5, unroll=2):
+            if x < y or x < i - 2:
+                x = (x + y + i).cast(2, 2)
             else:
                 x = (x - y).cast(2, 2)
         return x.cast(2, 1)
