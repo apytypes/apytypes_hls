@@ -4,7 +4,7 @@ Formats, casts and rounding
 What the compiler accepts
 -------------------------
 
-Write a straight-line function with named scalar inputs and a single
+Write a function with named scalar inputs and a single
 APyTypes scalar result. Local assignments, unary signs, ``+``, ``-``,
 ``*``, ``/`` and ``.cast()`` work for both numeric families. Python
 numbers in binary expressions convert to the other operand's format first.
@@ -14,9 +14,64 @@ floating point in one operation.
 Cast arguments and shift distances must be known at compile time. For
 example, ``x.cast(frac_bits=x.frac_bits - 1)`` uses format information,
 whereas a shift by another scalar input depends on runtime data.
-Branches, loops, arbitrary helper calls, arrays and stochastic rounding
+Arbitrary helper calls, arrays and stochastic rounding
 are not supported. A :class:`~apytypes_hls.CompileError` identifies the
 offending source location when available.
+
+Branches and bounded loops
+--------------------------
+
+Use a single comparison (``<``, ``<=``, ``>``, ``>=``, ``==`` or ``!=``) in an
+``if`` statement or conditional expression. Static conditions such as
+``x.bits > 8`` select a path at compile time. Scalar comparisons retain both
+paths; replay and generated code execute only the chosen one. Unlike
+arithmetic operands, comparison thresholds must not be rounded to the
+input format. A wider constant can affect backend width limits.
+
+Both paths must define each local used after the branch, possibly by
+keeping its previous value. For each merged local, conditional expression
+or pair of returns, the compiler inserts widening casts at the **ends**
+of the paths. Arithmetic inside each path retains its own precision.
+
+* Fixed point takes the larger integer and fractional widths independently.
+  For example, ``fixed<4,0>`` and ``fixed<1,3>`` join at ``fixed<4,3>``.
+* Floating point takes the larger mantissa width and a common exponent
+  range. With standard biases this takes the larger exponent width.
+  With custom biases the larger bias covers the lower end; extra exponent
+  bits are added if needed to cover the upper end.
+* Fixed and floating point cannot join. A Python numeric literal opposite
+  an APyTypes scalar is represented exactly before the join.
+
+For example, negation adds one fixed-point integer bit. The compiler
+widens the positive path to match, so even the most negative input has
+a representable magnitude:
+
+.. code-block:: python
+
+   def magnitude(x):
+       if x < 0:
+           return -x
+       return x
+
+The selected number is preserved, but its format can differ from the
+one Python returns on that path. Later operations use the common format,
+which can affect their precision and rounding. To compare raw bits with
+Python, use the same explicit casts in the reference at each join.
+
+Use ``for i in range(start, stop, step)`` with static integers and a nonzero
+step. Python's one- and two-argument forms also work. Stable loop-carried
+values stay in a loop. The compiler specializes individual iterations when
+the body uses the index or changes the format of a carried value. For
+example, ``acc += x`` can widen on every step. Cast in the loop if you
+intend to round or wrap on each step. The compiler never inserts that cast.
+
+To group iterations, use :func:`apytypes_hls.range` with a positive integer
+``unroll``. For example, ``hls.range(7, unroll=3)`` runs seven iterations in
+Python. For a stable loop the compiler repeats three copies of the body
+twice and emits the final iteration separately. It does not reassociate
+the arithmetic. :meth:`~apytypes_hls.Kernel.operation_counts` counts those
+four copies, not seven executions. Dynamic bounds, ``while``, loop
+``else``, ``break``, ``continue`` and returns inside loops are unsupported.
 
 Fixed point: match the caller's cast policy
 -------------------------------------------

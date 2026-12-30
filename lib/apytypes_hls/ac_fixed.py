@@ -3,7 +3,7 @@
 from apytypes import QuantizationMode
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import temporary_prefix
+from ._c_common import emit_block, temporary_prefix
 from .ir import CompileError, FixedFormat, Kernel, Operation
 
 _BINARY = {"add": "+", "sub": "-", "mul": "*"}
@@ -15,7 +15,7 @@ def needs_c99(kernel: Kernel) -> bool:
     return any(
         op.opcode == "cast"
         and QuantizationMode(op.quantization.value).name in ("TO_POS", "TO_AWAY")
-        for op in kernel.operations
+        for op in kernel.scalar_operations()
     )
 
 
@@ -46,7 +46,7 @@ def _cast(op: Operation, arg: str) -> str:
 def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit a typed function, preserving the binary point of every result."""
     prefix = temporary_prefix(kernel, reserved=RESERVED)
-    for op in kernel.operations:
+    for op in kernel.scalar_operations():
         if not isinstance(op.result.format, FixedFormat):
             raise CompileError(
                 "ac_fixed cannot export floating-point operations", op.location
@@ -67,19 +67,18 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         result_type = "void"
     lines.append(f"{result_type} {kernel.name}({', '.join(params)}) {{")
     names = {v: v.name for v in kernel.inputs}
-    for op in kernel.operations:
-        args = [names[v] for v in op.operands]
-        name = names[op.result] = prefix + op.result.name
+
+    def scalar(op, name, args):
         fmt = op.result.format
         decl = f"    {_type(fmt)} {name}"
         if op.opcode == "const":
             lines.extend(raw_fixed(name, fmt.bits, fmt.int_bits, op.immediate))
-            continue
+            return
         if op.opcode in ("shl", "shr"):
             lines.extend(
                 [f"{decl};", f"    {name}.set_slc(0, {args[0]}.slc<{fmt.bits}>(0));"]
             )
-            continue
+            return
         if op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("pos", "neg"):
@@ -91,5 +90,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                 f"unsupported ac_fixed operation: {op.opcode}", op.location
             )
         lines.append(f"{decl} = {expr};")
+
+    emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
     result = f"{prefix}out =" if target == "bambu" else "return"
     return "\n".join([*lines, f"    {result} {names[kernel.output]};", "}", ""])

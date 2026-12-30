@@ -2,7 +2,7 @@
 
 from apytypes import QuantizationMode
 
-from ._c_common import temporary_prefix
+from ._c_common import emit_block, temporary_prefix
 from .ir import CompileError, FixedFormat, FloatFormat, Format, Kernel, Operation
 
 _BINARY = {"mul": "*", "add": "+", "sub": "-"}
@@ -62,7 +62,7 @@ def _check_float(
 def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
     # Check operations first so failures point at the offending expression.
     formats = set()
-    for op in kernel.operations:
+    for op in kernel.scalar_operations():
         fmt = op.result.format
         formats.add(type(fmt))
         if isinstance(fmt, FloatFormat):
@@ -92,9 +92,8 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
         "",
         f"{_type(kernel.output.format)} {kernel.name}({params}) {{",
     ]
-    for op in kernel.operations:
-        args = [names[v] for v in op.operands]
-        name = names[op.result] = prefix + op.result.name
+
+    def scalar(op, name, args):
         fmt = op.result.format
         decl = f"    {_type(fmt)} {name}"
         if op.opcode in _FLOAT_BINARY:
@@ -118,7 +117,7 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
                 raw = f"{args[0]}.range()"
             accessor = "bits_ref" if isinstance(fmt, FloatFormat) else "range"
             lines.extend([f"{decl};", f"    {name}.{accessor}() = {raw};"])
-            continue
+            return
         elif op.opcode == "cast":
             quant = _QUANTIZATION.get(op.quantization.name)
             overflow = _OVERFLOW.get(op.overflow.name)
@@ -128,4 +127,6 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
         else:
             raise CompileError(f"unsupported Vitis operation: {op.opcode}", op.location)
         lines.append(f"{decl} = {expr};")
+
+    emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
     return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""])

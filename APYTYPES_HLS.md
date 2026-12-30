@@ -185,8 +185,11 @@ of a program with input-dependent control flow.
    option is to expose the C++ format calculations directly.
 5. Build static single assignment (SSA) values, explicit branches, loop-carried
    values and memory operations. Keep casts and implicit conversions visible.
-   At control-flow joins, require a consistent representation or prove that
-   a conversion preserves the source behavior.
+   At branch joins, widen each merged value to a common representation.
+   Fixed point takes the maximum integer and fractional widths separately;
+   floating point covers both exponent ranges and the wider mantissa.
+   Insert casts after branch arithmetic. The selected number is preserved,
+   but subsequent operations use the common format, not a path-specific one.
 
 For the example above, a human-readable IR could be:
 

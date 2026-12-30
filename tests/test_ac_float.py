@@ -137,6 +137,20 @@ def test_c_simulation(tmp_path):
     def ratio(x, y):
         return x / y
 
+    def feedback(x, y):
+        for _ in hls.range(5, unroll=2):
+            x = x + y if x < 0 else x - y
+        return x
+
+    def select(x, y):
+        return x if x < 0 else y
+
+    kernel = hls.compile(select, inputs={"x": F(5, 10), "y": F(8, 7)})
+    source.append(kernel.export_cpp("ac_float"))
+    for x, y in ((-1.125, 3.0), (1.125, -3.0)):
+        calls.append(f"std::cout << select({x}, {y}).to_double() << ' ';")
+        expected.append(float(select(F(5, 10).from_float(x), F(8, 7).from_float(y))))
+
     fmt = F(5, 3)
     values = [-2.0, -1.625, -1.0, -0.75, 0.25, 0.875, 1.0, 1.375, 1.875, 3.0]
     literals = ", ".join(map(str, values))
@@ -152,12 +166,13 @@ def test_c_simulation(tmp_path):
         Q.TIES_AWAY,
         Q.TIES_ZERO,
     ]
-    for fn, mode in product((ratio, datapath), modes):
+    functions = (ratio, datapath, feedback)
+    for fn, mode in product(functions, modes):
         kernel = hls.compile(fn, inputs={"x": fmt, "y": fmt}, float_quantization=mode)
         name = f"{fn.__name__}_{mode.name}"
         source.append(replace(kernel, name=name).export_cpp("ac_float"))
         calls.append(f"std::cout << {name}(x, y).to_double() << ' ';")
-    for x, y, fn, mode in product(values, values, (ratio, datapath), modes):
+    for x, y, fn, mode in product(values, values, functions, modes):
         with APyFloatQuantizationContext(mode):
             expected.append(float(fn(fmt.from_float(x), fmt.from_float(y))))
 

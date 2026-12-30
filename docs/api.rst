@@ -6,13 +6,15 @@ Python API
 Import the public API with ``import apytypes_hls as hls``. Pass
 :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat` samples to
 :func:`compile`, or describe the same bit layouts with :class:`FixedFormat`
-or :class:`FloatFormat`. The resulting :class:`Kernel` records each
-:class:`Operation` and its result :class:`Value`.
+or :class:`FloatFormat`. The resulting :class:`Kernel` records scalar
+operations and structured control flow.
 
 Compilation
 -----------
 
 .. autofunction:: compile
+
+.. autofunction:: range
 
 Input formats
 -------------
@@ -36,6 +38,14 @@ Graph inspection
 
 .. autoclass:: Operation
    :members:
+
+.. autoclass:: Comparison
+
+.. autoclass:: Region
+
+.. autoclass:: If
+
+.. autoclass:: For
 
 Diagnostics
 -----------

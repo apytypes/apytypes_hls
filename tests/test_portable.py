@@ -134,11 +134,41 @@ def _vectors():
     def tiny(x, y):
         return (x - (y >> 1)) * (-x)
 
+    def controlled(x, y):
+        acc = x
+        for _ in hls.range(7, unroll=3):
+            if acc < y:
+                acc = (acc + x).cast(3, 2, overflow=OverflowMode.SAT)
+            else:
+                acc = (acc - y).cast(3, 2, overflow=OverflowMode.SAT)
+        return acc
+
+    def swap(x, y):
+        for _ in range(3):
+            old = x
+            x = y
+            y = old
+        return x - y
+
+    def select(x, y):
+        return x if x < y else y
+
+    a, b = F(4, 0), F(1, 3)
+    yield (
+        hls.compile(select, inputs={"x": a, "y": b}),
+        [
+            ((i, j), select(a.from_bits(i), b.from_bits(j)).cast(4, 3).to_bits())
+            for i, j in product(range(16), repeat=2)
+        ],
+    )
+
     for fn, a, b in [
         (wide, F(16, 16), F(16, 16)),
         (signed_constant, F(22, 16), F(15, 20)),
         (repeated, F(3, 2), F(2, 3)),
         (tiny, F(1, 0), F(1, 0)),
+        (controlled, F(3, 2), F(2, 3)),
+        (swap, F(2, 2), F(2, 2)),
     ]:
         kernel = hls.compile(fn, inputs={"x": a, "y": b})
         yield (

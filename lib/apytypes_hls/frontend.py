@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import operator
+import sys
 import textwrap
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -20,14 +21,21 @@ from apytypes import (
     get_float_quantization_mode,
 )
 
+from .directives import range as hls_range
 from .ir import (
     ARITHMETIC,
+    COMPARISONS,
+    Comparison,
     CompileError,
     FixedFormat,
     FloatFormat,
+    For,
     Format,
+    If,
+    Instruction,
     Kernel,
     Operation,
+    Region,
     Scalar,
     SourceLocation,
     Value,
@@ -35,6 +43,14 @@ from .ir import (
     scalar_format,
 )
 
+_COMPARISONS = {
+    ast.Lt: "<",
+    ast.LtE: "<=",
+    ast.Gt: ">",
+    ast.GtE: ">=",
+    ast.Eq: "==",
+    ast.NotEq: "!=",
+}
 _BINARY = {
     ast.Add: "add",
     ast.Sub: "sub",
@@ -70,6 +86,9 @@ _CONSTRUCTORS = (
 )
 _SYMBOLS = (
     *_CONSTRUCTORS,
+    range,
+    hls_range,
+    sys.modules[__package__],
     APyFixedCastContext,
     APyFloatQuantizationContext,
     QuantizationMode,
@@ -129,7 +148,7 @@ def compile(
     Parameters
     ----------
     func : callable
-        Straight-line function with readable Python source.
+        Scalar function with readable Python source.
     inputs : mapping
         Map every parameter name to an :class:`~apytypes.APyFixed` or
         :class:`~apytypes.APyFloat` sample, or a :class:`~apytypes_hls.FixedFormat`
@@ -211,7 +230,7 @@ def compile(
         float_quantization,
     )
     result = frontend.block(definition.body)
-    if result is None:
+    if not isinstance(result, Value):
         raise frontend.error(
             definition, "expected an APyFixed or APyFloat return value"
         )
@@ -227,9 +246,10 @@ class _Frontend(ast.NodeVisitor):
         self.policy = policy
         self.float_mode = float_mode
         closure = inspect.getclosurevars(func)
-        self.constants = {**closure.globals, **closure.nonlocals}
+        self.constants = {**closure.builtins, **closure.globals, **closure.nonlocals}
         self.env = {v.name: v for v in params}
-        self.ops: list[Operation] = []
+        self.ops: list[Instruction] = []
+        self.next_id = 0
 
     def location(self, node):
         original = self.lines[node.lineno - 1]
@@ -253,8 +273,13 @@ class _Frontend(ast.NodeVisitor):
     def generic_visit(self, node):
         raise self.error(node, f"unsupported syntax: {type(node).__name__}")
 
+    def fresh(self, fmt):
+        result = Value(str(self.next_id), fmt)
+        self.next_id += 1
+        return result
+
     def emit(self, node, opcode, operands, prototype, **attrs):
-        result = Value(str(len(self.ops)), scalar_format(prototype))
+        result = self.fresh(scalar_format(prototype))
         self.ops.append(
             Operation(opcode, operands, result, self.location(node), **attrs)
         )
@@ -264,21 +289,277 @@ class _Frontend(ast.NodeVisitor):
         return self.emit(node, "const", (), value, immediate=value.to_bits())
 
     def block(self, statements):
-        for stmt in statements:
+        for i, stmt in enumerate(statements):
             if (
                 isinstance(stmt, ast.Expr)
                 and isinstance(stmt.value, ast.Constant)
                 and isinstance(stmt.value.value, str)
             ):
                 continue  # Docstring.
+            # A guard return makes the continuation part of the other path.
+            # Ordinary assignment-only branches share a single continuation.
+            if isinstance(stmt, ast.If) and any(
+                isinstance(n, ast.Return) for n in ast.walk(stmt)
+            ):
+                tail = statements[i + 1 :]
+                branch = ast.If(stmt.test, stmt.body + tail, stmt.orelse + tail)
+                return self.visit(ast.copy_location(branch, stmt))
             result = self.visit(stmt)
             if result is not None:
                 return result
         return None
 
+    def exact_literal(self, node, number, fmt):
+        # Neither comparison thresholds nor branch results should round or
+        # wrap just to match the other operand's format.
+        value = fmt.from_float(number)
+        if value != number:
+            if isinstance(fmt, FixedFormat):
+                numerator, denominator = number.as_integer_ratio()
+                frac = denominator.bit_length() - 1
+                bits = numerator.bit_length() + 1
+                value = APyFixed(numerator, int_bits=bits - frac, frac_bits=frac)
+            else:
+                value = APyFloat.from_float(number, 11, 52)
+                if value != number:
+                    raise self.error(node, "numeric literal is not exact")
+        return value
+
+    def visit_Compare(self, node):
+        symbol = _COMPARISONS.get(type(node.ops[0]))
+        if len(node.ops) != 1 or symbol is None:
+            raise self.error(node, "expected a single numeric comparison")
+        left, right = self.visit(node.left), self.visit(node.comparators[0])
+        if type(left) in (int, float) and type(right) in (int, float):
+            return COMPARISONS[symbol](left, right)
+        if isinstance(left, Value) and type(right) in (int, float):
+            rhs = node.comparators[0]
+            right = self.constant(rhs, self.exact_literal(rhs, right, left.format))
+        elif isinstance(right, Value) and type(left) in (int, float):
+            left = self.constant(
+                node.left, self.exact_literal(node.left, left, right.format)
+            )
+        if not isinstance(left, Value) or not isinstance(right, Value):
+            raise self.error(node, "expected numeric comparison operands")
+        if type(left.format) is not type(right.format):
+            raise self.error(node, "mixed APyFixed and APyFloat comparison")
+        return Comparison(left, symbol, right)
+
+    def condition(self, node):
+        test = self.visit(node)
+        if not isinstance(test, Comparison) and type(test) not in (bool, int, float):
+            raise self.error(node, "expected an explicit scalar comparison")
+        return test
+
+    def capture(self, env, run):
+        """Compile a region with isolated bindings but globally unique SSA names."""
+        outer = self.env, self.ops
+        self.env, self.ops = env.copy(), []
+        try:
+            result = run()
+            return self.ops, self.env, result
+        finally:
+            self.env, self.ops = outer
+
+    def join_format(self, node, a, b):
+        if a == b:
+            return a
+        if isinstance(a, FixedFormat) and isinstance(b, FixedFormat):
+            return FixedFormat(
+                max(a.int_bits, b.int_bits), max(a.frac_bits, b.frac_bits)
+            )
+        if isinstance(a, FloatFormat) and isinstance(b, FloatFormat):
+            # Normal exponents span [1-bias, 2**E-2-bias]. Cover both
+            # intervals; the wider mantissa also covers both subnormal grids.
+            bias = max(a.bias, b.bias)
+            highest = max((1 << f.exp_bits) - 2 - f.bias for f in (a, b))
+            exp_bits = (highest + bias + 1).bit_length()
+            return FloatFormat(exp_bits, max(a.man_bits, b.man_bits), bias)
+        raise self.error(node, "cannot merge APyFixed and APyFloat branches")
+
+    def merge(self, node, test, yes, no, pairs):
+        """Insert exact conversions at region exits, after branch arithmetic."""
+        loc = self.location(node)
+
+        def literal(ops, number, other):
+            value = self.exact_literal(node, number, other.format)
+            result = self.fresh(scalar_format(value))
+            ops.append(Operation("const", (), result, loc, immediate=value.to_bits()))
+            return result
+
+        def widen(ops, value, fmt):
+            if value.format == fmt:
+                return value
+            result = self.fresh(fmt)
+            if isinstance(fmt, FixedFormat):
+                op = Operation(
+                    "cast",
+                    (value,),
+                    result,
+                    loc,
+                    quantization=QuantizationMode.TRN,
+                    overflow=OverflowMode.WRAP,
+                )
+            else:
+                op = Operation(
+                    "fcast",
+                    (value,),
+                    result,
+                    loc,
+                    quantization=QuantizationMode.TIES_EVEN,
+                )
+            ops.append(op)
+            return result
+
+        left, right, results = [], [], []
+        for a, b in pairs:
+            if type(a) in (int, float) and isinstance(b, Value):
+                a = literal(yes, a, b)
+            if type(b) in (int, float) and isinstance(a, Value):
+                b = literal(no, b, a)
+            if not isinstance(a, Value) or not isinstance(b, Value):
+                raise self.error(node, "expected compatible values on both paths")
+            fmt = self.join_format(node, a.format, b.format)
+            left.append(widen(yes, a, fmt))
+            right.append(widen(no, b, fmt))
+            results.append(self.fresh(fmt))
+        self.ops.append(
+            If(
+                test,
+                Region(tuple(yes), tuple(left)),
+                Region(tuple(no), tuple(right)),
+                tuple(results),
+                loc,
+            )
+        )
+        return results
+
+    def visit_If(self, node):
+        test = self.condition(node.test)
+        if not isinstance(test, Comparison):
+            return self.block(node.body if test else node.orelse)
+        yes, then_env, a = self.capture(self.env, lambda: self.block(node.body))
+        no, else_env, b = self.capture(self.env, lambda: self.block(node.orelse))
+        if a is not None or b is not None:
+            return self.merge(node, test, yes, no, [(a, b)])[0]
+
+        # Only definitely assigned locals are visible beyond the join.
+        merged = {}
+        pairs = {}
+        for name, a in then_env.items():
+            if name not in else_env:
+                continue
+            b = else_env[name]
+            if type(a) is type(b) and a == b:
+                merged[name] = a
+            else:
+                pairs[name] = (a, b)
+        results = self.merge(node, test, yes, no, pairs.values())
+        merged.update(zip(pairs, results))
+        self.env = merged
+
+    def visit_IfExp(self, node):
+        test = self.condition(node.test)
+        if not isinstance(test, Comparison):
+            return self.visit(node.body if test else node.orelse)
+        yes, _, a = self.capture(self.env, lambda: self.visit(node.body))
+        no, _, b = self.capture(self.env, lambda: self.visit(node.orelse))
+        return self.merge(node, test, yes, no, [(a, b)])[0]
+
+    def visit_Pass(self, node):
+        pass
+
+    def loop_range(self, node):
+        if not isinstance(node, ast.Call):
+            raise self.error(node, "expected a bounded range loop")
+        # Resolve by identity, not spelling: never call a shadowed range.
+        callee = self.visit(node.func)
+        if callee is not range and callee is not hls_range:
+            raise self.error(node, "expected range or hls.range")
+        args = [self.visit(arg) for arg in node.args]
+        if any(type(arg) is not int for arg in args):
+            raise self.error(node, "range bounds must be static integers")
+        factor = 1
+        for kw in node.keywords:
+            if callee is not hls_range or kw.arg != "unroll":
+                raise self.error(node, "unsupported range keyword")
+            factor = self.visit(kw.value)
+        return hls_range(*args, unroll=factor), factor
+
+    def visit_For(self, node):
+        if not isinstance(node.target, ast.Name) or node.orelse:
+            raise self.error(node, "expected a simple range loop without else")
+        indices, factor = self.loop_range(node.iter)
+        if not indices:
+            return
+        target = node.target.id
+        nodes = [n for stmt in node.body for n in ast.walk(stmt)]
+        if any(isinstance(n, ast.Return) for n in nodes):
+            raise self.error(node, "return inside a loop is not supported")
+        names = {
+            n.id
+            for n in nodes
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
+        indexed = any(isinstance(n, ast.Name) and n.id == target for n in nodes)
+        groups, remainder = divmod(len(indices), factor)
+        if not indexed and groups > 1:
+            checkpoint = self.next_id
+            if self.repeat(node, names, groups, factor):
+                self.env[target] = indices[-1]
+                indices = indices[len(indices) - remainder :]
+            else:
+                # Discard names allocated by the speculative group.
+                self.next_id = checkpoint
+        # Index-dependent operations (including format expressions) and
+        # changing widths need a distinct specialization per iteration.
+        for i in indices:
+            self.env[target] = i
+            self.block(node.body)
+
+    def repeat(self, node, names, groups, factor):
+        env = self.env.copy()
+        carried = [k for k, v in env.items() if k in names and isinstance(v, Value)]
+        initial = tuple(env[k] for k in carried)
+        arguments = tuple(self.fresh(v.format) for v in initial)
+        env.update(zip(carried, arguments))
+
+        def group():
+            for _ in range(factor):
+                self.block(node.body)
+
+        ops, end, _ = self.capture(env, group)
+        for name in names.intersection(env):
+            before, after = env[name], end.get(name)
+            if isinstance(before, Value):
+                if not isinstance(after, Value) or after.format != before.format:
+                    return False
+            elif type(before) is not type(after) or before != after:
+                return False
+        outputs = carried.copy()
+        constants = {}
+        for name, value in end.items():
+            if name in names and name not in env:
+                if isinstance(value, Value):
+                    outputs.append(name)
+                elif isinstance(value, Comparison):
+                    # The predicate may reference an iteration-local SSA value.
+                    return False
+                else:
+                    constants[name] = value
+        body = Region(tuple(ops), tuple(end[k] for k in outputs))
+        results = tuple(self.fresh(v.format) for v in body.outputs)
+        self.ops.append(
+            For(groups, initial, arguments, body, results, self.location(node))
+        )
+        self.env.update(constants)
+        self.env.update(zip(outputs, results))
+        return True
+
     def visit_Return(self, node):
         value = self.visit(node.value) if node.value else None
-        if not isinstance(value, Value):
+        # A numeric literal can take its format from the opposite return.
+        if not isinstance(value, Value) and type(value) not in (int, float):
             raise self.error(node, "expected an APyFixed or APyFloat return value")
         return value
 
@@ -349,6 +630,8 @@ class _Frontend(ast.NodeVisitor):
 
     def visit_Attribute(self, node):
         base = self.visit(node.value)
+        if base is sys.modules[__package__] and node.attr == "range":
+            return hls_range
         if isinstance(base, Value):
             fields = (
                 ("exp_bits", "man_bits", "bias")
@@ -452,7 +735,7 @@ class _Frontend(ast.NodeVisitor):
         callee = self.visit(node.func.value if cast else node.func)
         args = [self.visit(a) for a in node.args]
         kwargs = {kw.arg: self.visit(kw.value) for kw in node.keywords}
-        if any(isinstance(v, Value) for v in (*args, *kwargs.values())):
+        if any(isinstance(v, (Value, Comparison)) for v in (*args, *kwargs.values())):
             raise self.error(node, "constructor and cast arguments must be static")
         if cast:
             if not isinstance(callee, Value):

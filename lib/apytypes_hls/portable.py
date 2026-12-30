@@ -2,7 +2,7 @@
 
 from apytypes import QuantizationMode
 
-from ._c_common import temporary_prefix
+from ._c_common import emit_block, temporary_prefix
 from .ir import CompileError, FloatFormat, Kernel, Operation
 
 
@@ -31,6 +31,26 @@ class _Emitter:
     def __init__(self, word: int):
         self.word = word
         self.lines: list[str] = []
+
+    def compare(self, condition, names, location):
+        operands = (condition.left, condition.right)
+        frac = max(v.format.frac_bits for v in operands)
+        width = frac + max(v.format.int_bits for v in operands)
+        if width > 64:
+            raise CompileError(
+                "C comparison alignment requires more than 64 bits", location
+            )
+        word = 32 if width <= 32 else 64
+
+        def key(v):
+            # Align signed values, then flip the carrier sign bit so unsigned
+            # comparison has signed ordering. Works for one-bit ports too.
+            raw = f"({_uint(word)}){names[v]}"
+            signed = _extend(raw, v.format.bits, word)
+            aligned = _left(f"({signed})", frac - v.format.frac_bits)
+            return f"({aligned} ^ {_hex(1 << (word - 1))})"
+
+        return f"{key(condition.left)} {condition.symbol} {key(condition.right)}"
 
     def let(self, name: str, expr: str, comment: str = "", *, ctype: str = "") -> str:
         suffix = f"  /* {comment} */" if comment else ""
@@ -175,7 +195,7 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     widest = 0
     for value, loc in [
         *((v, None) for v in kernel.inputs),
-        *((op.result, op.location) for op in kernel.operations),
+        *((op.result, op.location) for op in kernel.scalar_operations()),
     ]:
         if isinstance(value.format, FloatFormat):
             raise CompileError(
@@ -211,15 +231,25 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         raw = f"({_uint(emitter.word)}){v.name}"
         expr = _extend(raw, v.format.bits, emitter.word)
         names[v] = emitter.let(f"{prefix}in{i}", expr, f"{v.name}: {v.format}")
-    for op in kernel.operations:
-        name = prefix + op.result.name
-        expr = emitter.expression(op, name, [names[v] for v in op.operands])
-        names[op.result] = emitter.let(
+
+    def scalar(op, name, args):
+        expr = emitter.expression(op, name, args)
+        emitter.let(
             name,
             expr,
             f"{op.label()} : {op.result.format}",
             ctype=_bitint(op.result.format.bits) if bitint else "",
         )
+
+    emit_block(
+        kernel,
+        emitter.lines,
+        names,
+        prefix,
+        lambda v: _bitint(v.format.bits) if bitint else _uint(emitter.word),
+        scalar,
+        emitter.compare,
+    )
     result = names[kernel.output]
     if not bitint and out.bits < emitter.word:
         result += f" & {_hex((1 << out.bits) - 1)}"

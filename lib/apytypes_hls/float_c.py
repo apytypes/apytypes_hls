@@ -4,7 +4,7 @@ import math
 
 from apytypes import QuantizationMode
 
-from ._c_common import temporary_prefix
+from ._c_common import emit_block, temporary_prefix
 from .ir import CompileError, FloatFormat, Kernel, Operation
 
 _BINARY = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
@@ -27,7 +27,7 @@ def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
     # A TrueFloat specification applies to the whole function, including ports.
     # A wider result type must not silently widen an earlier product.
     rounding = None
-    for op in kernel.operations:
+    for op in kernel.scalar_operations():
         if op.result.format != fmt or any(v.format != fmt for v in op.operands):
             raise CompileError(
                 f"{target}: floating-point export requires one format throughout the kernel",
@@ -73,9 +73,8 @@ def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
         f"{ctype} {kernel.name}({params}) {{",
     ]
     names = {v: v.name for v in kernel.inputs}
-    for op in kernel.operations:
-        args = [names[v] for v in op.operands]
-        name = names[op.result] = prefix + op.result.name
+
+    def scalar(op, name, args):
         if op.opcode == "const":
             expr = _literal(op, ctype)
         elif op.opcode in _BINARY:
@@ -87,4 +86,6 @@ def emit_float(kernel: Kernel, target: str) -> tuple[str, str]:
                 f"unsupported {target} operation: {op.opcode}", op.location
             )
         lines.append(f"    {ctype} {name} = {expr};")
+
+    emit_block(kernel, lines, names, prefix, lambda v: ctype, scalar)
     return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""]), options

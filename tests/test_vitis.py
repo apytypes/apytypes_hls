@@ -165,10 +165,22 @@ def test_ap_float_header_compilation(tmp_path):
 )
 def test_c_simulation(tmp_path):
     """Exhaust mixed 4- and 3-bit inputs for every supported rounding rule."""
+
+    def feedback(x, y):
+        for _ in hls.range(5, unroll=2):
+            if x < y:
+                x = (x + y).cast(2, 2)
+            else:
+                x = (x - y).cast(2, 2)
+        return -x if x < 0 else x
+
     source = ["#include <iostream>"]
     calls = []
     expected = []
     x_fmt, y_fmt = hls.FixedFormat(2, 2), hls.FixedFormat(2, 1)
+    kernel = hls.compile(feedback, inputs={"x": x_fmt, "y": y_fmt})
+    source.append(kernel.export_cpp("vitis"))
+    calls.append("std::cout << feedback(x, y).range().to_uint() << ' ';")
     modes = [
         QuantizationMode.TRN,
         QuantizationMode.TRN_ZERO,
@@ -204,6 +216,7 @@ def test_c_simulation(tmp_path):
     for i in range(16):
         for j in range(8):
             x, y = x_fmt.from_bits(i), y_fmt.from_bits(j)
+            expected.append(feedback(x, y).cast(3, 2).to_bits())
             for q in modes:
                 for o in (OverflowMode.WRAP, OverflowMode.SAT):
                     with APyFixedCastContext(q, o):

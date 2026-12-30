@@ -1,7 +1,7 @@
 # apytypes_hls
 
-Compile straight-line [APyTypes](https://github.com/apytypes/apytypes)
-scalar functions into typed dataflow graphs. Inspect and replay fixed-point
+Compile [APyTypes](https://github.com/apytypes/apytypes) scalar functions
+with branches and bounded loops into typed IR. Inspect and replay fixed-point
 and floating-point kernels. Generate source for Bambu, Catapult, Dynamatic
 or Vitis HLS. Compilation uses
 the input **formats**, not the sample values, and does not run the original
@@ -56,7 +56,8 @@ func @filter_step(%x: fixed<3,5>, %a: fixed<2,4>, %b: fixed<3,5>) {
 ```
 
 - Pass `hls.FixedFormat(3, 5)` instead of a sample when only the format is known.
-- Inspect `kernel.operations` for operands, result formats and source locations.
+- Inspect `kernel.operations` at the top level or `kernel.walk()` for all
+  instructions, including both branches and nested loop bodies.
   `kernel.operation_counts()` counts IR operations, not hardware resources.
 - `kernel.draw_graph()` returns Graphviz DOT text. Neither Graphviz nor Vitis
   is needed to compile, inspect or replay a kernel.
@@ -123,6 +124,36 @@ field. Explicit cast arguments take precedence. Construct contexts directly
 in the `with` statement: saved contexts can change the outer cast policy in
 APyTypes 0.5.1.
 
+## Control flow
+
+Use scalar comparisons in `if`/`elif`/`else` statements and conditional
+expressions. Both paths are compiled, but only the selected path runs.
+Values that meet at a branch widen automatically. For example, choosing
+between `x` and `-x` keeps the extra integer bit from fixed-point negation
+on both paths. The IR shows the casts, and later operations use that
+common format. See the [format rules](docs/numerics.rst) for details.
+
+```python
+def feedback(x, step):
+    for _ in hls.range(7, unroll=3):
+        if x < 0:
+            x = (x + step).cast(3, 5)
+        else:
+            x = (x - step).cast(3, 5)
+    return x
+
+
+fmt = hls.FixedFormat(3, 5)
+kernel = hls.compile(feedback, inputs={"x": fmt, "step": fmt})
+kernel.print_ir()
+```
+
+Ordinary `range` works with static integer bounds and steps. Here
+`hls.range` runs like Python `range`, but the compiler emits two groups
+of three iterations followed by one remaining iteration. Every cast
+stays in order. Loops that use the index or change accumulator widths
+are expanded at compile time rather than silently narrowing results.
+
 ## Choosing an exporter
 
 | Target | Fixed point | Floating point |
@@ -183,8 +214,9 @@ operation and cast must use `TIES_EVEN` (or `RND_CONV`). Unsupported modes,
 widths and custom biases still raise `hls.CompileError`. Python replay
 continues to use APyTypes semantics.
 
-Unsupported syntax raises `hls.CompileError`. Branches, loops, arrays,
-saved contexts, stochastic rounding, scheduling, MLIR and direct RTL generation
+Unsupported syntax raises `hls.CompileError`. Dynamic loop bounds, `while`,
+`break`, `continue`, returns inside loops, arrays, saved contexts,
+stochastic rounding, general scheduling, MLIR and direct RTL generation
 are outside this implementation. See the
 [design and implementation plan](APYTYPES_HLS.md) for the roadmap.
 

@@ -1,7 +1,7 @@
 """Algorithmic C floating-point export for finite, normal arithmetic."""
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import temporary_prefix
+from ._c_common import emit_block, temporary_prefix
 from .ir import CompileError, FloatFormat, Format, Kernel, Operation
 
 
@@ -49,7 +49,9 @@ def _constant(op: Operation, name: str, decl: str) -> list[str]:
 def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit ac_float operations with one destination rounding per IR result."""
     prefix = temporary_prefix(kernel, reserved=RESERVED | {"ac_float"})
-    types = {op.result: _type(op.result.format, op) for op in kernel.operations}
+    types = {
+        op.result: _type(op.result.format, op) for op in kernel.scalar_operations()
+    }
     types.update((v, _type(v.format)) for v in kernel.inputs)
     params = ", ".join(f"{types[v]} {v.name}" for v in kernel.inputs)
     lines = [
@@ -60,24 +62,24 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     ]
     if target == "catapult":
         lines.append("#pragma hls_design top")
-    lines.append(f"{types[kernel.output]} {kernel.name}({params}) {{")
+    result_type = types.get(kernel.output) or _type(kernel.output.format)
+    lines.append(f"{result_type} {kernel.name}({params}) {{")
     names = {v: v.name for v in kernel.inputs}
     zero_constants = set()
-    for op in kernel.operations:
-        args = [names[v] for v in op.operands]
-        name = names[op.result] = prefix + op.result.name
+
+    def scalar(op, name, args):
         decl = f"{types[op.result]} {name}"
         if op.opcode == "const":
             lines.extend(_constant(op, name, decl))
             if op.immediate == 0:
                 zero_constants.add(op.result)
-            continue
+            return
         if op.opcode in ("fadd", "fsub"):
             # Binary +/- are experimental in HLSLibs. The destination methods
             # use its precision and rounding during alignment and normalization.
             lines.append(f"    {decl};")
             lines.append(f"    {name}.{op.opcode[1:]}({args[0]}, {args[1]});")
-            continue
+            return
         if op.opcode == "fmul":
             expr = f"{args[0]} * {args[1]}"
         elif op.opcode == "fdiv":
@@ -97,4 +99,6 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                 f"unsupported ac_float operation: {op.opcode}", op.location
             )
         lines.append(f"    {decl} = {expr};")
+
+    emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
     return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""])

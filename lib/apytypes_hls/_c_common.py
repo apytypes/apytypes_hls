@@ -1,6 +1,6 @@
-"""Name checks shared by the C and C++ exporters."""
+"""Names and structured control flow shared by the C and C++ exporters."""
 
-from .ir import CompileError, Kernel
+from .ir import CompileError, FloatFormat, If, Kernel, Operation
 
 _RESERVED = set(
     """
@@ -35,3 +35,58 @@ def temporary_prefix(kernel: Kernel, *, reserved: set[str]) -> str:
     while any(name.startswith(prefix) for name in names):
         prefix += "v"
     return prefix
+
+
+def _comparison(condition, names, location):
+    a, b = names[condition.left], names[condition.right]
+    if condition.symbol == "!=" and isinstance(condition.left.format, FloatFormat):
+        # APyFloat's != is ordered: NaNs compare false, unlike C !=.
+        return f"{a} < {b} || {a} > {b}"
+    return f"{a} {condition.symbol} {b}"
+
+
+def emit_block(kernel, lines, names, prefix, ctype, scalar, compare=_comparison):
+    """Share control and parallel assignments; delegate numeric code to the target."""
+
+    def declare(v, init=""):
+        names[v] = prefix + v.name
+        suffix = f" = {init}" if init else ""
+        lines.append(f"    {ctype(v)} {names[v]}{suffix};")
+
+    def region(body, results, arguments=()):
+        start = len(lines)
+        # Snapshot all arguments before writing any result (e.g. swaps).
+        for arg, v in zip(arguments, results):
+            declare(arg, names[v])
+        block(body.operations)
+        for result, src in zip(results, body.outputs):
+            lines.append(f"    {names[result]} = {names[src]};")
+        for i in range(start, len(lines)):
+            lines[i] = "    " + lines[i]
+
+    def block(ops):
+        for op in ops:
+            if isinstance(op, Operation):
+                name = names[op.result] = prefix + op.result.name
+                scalar(op, name, [names[v] for v in op.operands])
+            elif isinstance(op, If):
+                for v in op.results:
+                    declare(v)
+                test = compare(op.condition, names, op.location)
+                lines.append(f"    if ({test}) {{")
+                region(op.then_body, op.results)
+                lines.append("    } else {")
+                region(op.else_body, op.results)
+                lines.append("    }")
+            else:
+                for i, v in enumerate(op.results):
+                    declare(v, names[op.initial[i]] if i < len(op.initial) else "")
+                counter = f"{prefix}i{len(lines)}"
+                lines.append(
+                    f"    for (unsigned long long {counter} = 0; "
+                    f"{counter} < {op.trip_count}ULL; ++{counter}) {{"
+                )
+                region(op.body, op.results, op.arguments)
+                lines.append("    }")
+
+    block(kernel.operations)

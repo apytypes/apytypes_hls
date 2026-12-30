@@ -84,6 +84,11 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
     def datapath(x, y):
         return (-x - 0.125) / (+y)
 
+    def feedback(x, y):
+        for _ in hls.range(5, unroll=2):
+            x = x - y if x > 0 else x + y
+        return x
+
     kernel = hls.compile(datapath, inputs={"x": fmt, "y": fmt})
     project = kernel.export_project("dynamatic")
     source = project["datapath.c"]
@@ -94,10 +99,13 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
     if not cc:
         pytest.skip("install Clang or GCC for C simulation")
     source += kernel_for(fmt).export_c("dynamatic")
+    source += hls.compile(feedback, inputs={"x": fmt, "y": fmt}).export_c("dynamatic")
     source += "\nint main(void) {\n"
     for x, y in [(1.0, 3.0), (-1.25, 0.75), (0.0, -0.5)]:
         expected = float(datapath(fmt.from_float(x), fmt.from_float(y)))
         source += f"    if (datapath({x}, {y}) != {expected!r}) return 1;\n"
+        expected = float(feedback(fmt.from_float(x), fmt.from_float(y)))
+        source += f"    if (feedback({x}, {y}) != {expected!r}) return 2;\n"
     # A fused multiply-add would instead return a nonzero result.
     d = 2 ** (-(fmt.man_bits // 2 + 2))
     source += f"    return multiply_add({1 + d}, {1 - d}, -1) != 0;\n}}\n"

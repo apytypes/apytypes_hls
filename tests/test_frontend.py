@@ -126,18 +126,24 @@ def test_context_resolution_and_restoration():
         assert kernel.evaluate(x=x).is_identical(reference)
 
 
-def test_dynamic_branch_is_not_specialized():
+def test_dynamic_branch_widens_before_return():
     def branch(x):
         if x > 0:
             return x
         return -x
 
-    with pytest.raises(hls.CompileError, match="If") as exc:
-        hls.compile(branch, inputs={"x": APyFixed(1, 2, 1)})
+    kernel = hls.compile(branch, inputs={"x": APyFixed(1, 2, 1)})
+    assert kernel.output.format == Q(3, 1)
+    op = kernel.operations[-1]
+    assert op.then_body.operations[-1].opcode == "cast"
+    assert op.else_body.operations[-1].opcode == "neg"
     lines, first = inspect.getsourcelines(branch)
-    assert exc.value.location == hls.SourceLocation(
+    assert op.location == hls.SourceLocation(
         __file__, first + 1, lines[1].index("if") + 1
     )
+    for raw in range(8):
+        x = APyFixed(raw, 2, 1)
+        assert kernel.evaluate(x=x).is_identical(branch(x).cast(3, 1))
 
 
 def test_rejects_dynamic_behavior_before_execution():

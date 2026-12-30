@@ -105,6 +105,17 @@ def test_saturation_after_scaling():
     not os.getenv("AC_FIXED_INCLUDE"), reason="set AC_FIXED_INCLUDE for HLSLibs headers"
 )
 def test_c_simulation(tmp_path):
+    def feedback(x, y):
+        for _ in hls.range(5, unroll=2):
+            if x < y:
+                x = (x + y).cast(2, 2)
+            else:
+                x = (x - y).cast(2, 2)
+        return x.cast(2, 1)
+
+    def magnitude(x):
+        return -x if x < 0 else x
+
     modes = [
         Q.TRN,
         Q.TRN_ZERO,
@@ -122,6 +133,10 @@ def test_c_simulation(tmp_path):
     calls = []
     expected = []
     x, y = F(2, 2), F(2, 1)
+    source.append(hls.compile(feedback, inputs={"x": x, "y": y}).export_cpp())
+    calls.append("std::cout << feedback(x, y).slc<3>(0).to_uint() % 8 << ' ';")
+    source.append(hls.compile(magnitude, inputs={"x": x}).export_cpp())
+    calls.append("std::cout << magnitude(x).slc<5>(0).to_uint() << ' ';")
     for q, o in product(modes, (OverflowMode.WRAP, OverflowMode.SAT)):
         kernel = hls.compile(
             datapath, inputs={"v0": x, "y": y}, quantization=q, overflow=o
@@ -146,11 +161,13 @@ def test_c_simulation(tmp_path):
     source.append("} } }")
     raw = wide(F(16, 24).from_bits(0)).to_bits()
     expected.extend([(raw >> 16) & 0xFFFFFFFF, (raw >> 80) & 1])
-    for i, j, q, o in product(
-        range(16), range(8), modes, (OverflowMode.WRAP, OverflowMode.SAT)
-    ):
-        with APyFixedCastContext(q, o):
-            expected.append(datapath(x.from_bits(i), y.from_bits(j)).to_bits())
+    for i, j in product(range(16), range(8)):
+        args = x.from_bits(i), y.from_bits(j)
+        expected.append(feedback(*args).to_bits())
+        expected.append(magnitude(args[0]).cast(3, 2).to_bits())
+        for q, o in product(modes, (OverflowMode.WRAP, OverflowMode.SAT)):
+            with APyFixedCastContext(q, o):
+                expected.append(datapath(*args).to_bits())
     cpp, exe = tmp_path / "test.cpp", tmp_path / "test.exe"
     cpp.write_text("\n".join(source), encoding="utf-8")
     subprocess.run(

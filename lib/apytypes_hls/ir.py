@@ -1,9 +1,10 @@
-"""Typed, straight-line static single assignment IR."""
+"""Typed static single assignment IR with structured control flow."""
 
 from __future__ import annotations
 
 import operator
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TextIO
 
@@ -346,9 +347,130 @@ class Operation:
         return ARITHMETIC[self.opcode](*args)
 
 
+COMPARISONS = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "==": operator.eq,
+    "!=": operator.ne,
+}
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """A scalar predicate, evaluated only on entry to its branch."""
+
+    left: Value
+    symbol: str
+    right: Value
+
+    def __str__(self):
+        return f"{self.left} {self.symbol} {self.right}"
+
+
+@dataclass(frozen=True)
+class Region:
+    """A nested block and the SSA values it yields to its parent."""
+
+    operations: tuple[Instruction, ...]
+    outputs: tuple[Value, ...]
+
+
+@dataclass(frozen=True)
+class If:
+    """Execute one region and bind its outputs to the branch results."""
+
+    condition: Comparison
+    then_body: Region
+    else_body: Region
+    results: tuple[Value, ...]
+    location: SourceLocation
+    opcode = "if"
+
+
+@dataclass(frozen=True)
+class For:
+    """Repeat a region a positive, static number of times.
+
+    Arguments start at the initial values. Each iteration rebinds them in
+    parallel from the leading outputs. Any additional outputs are locals
+    defined in the loop, available after the final iteration.
+    """
+
+    trip_count: int
+    initial: tuple[Value, ...]
+    arguments: tuple[Value, ...]
+    body: Region
+    results: tuple[Value, ...]
+    location: SourceLocation
+    opcode = "for"
+
+
+Instruction = Operation | If | For
+
+
+def _walk(ops: tuple[Instruction, ...]) -> Iterator[Instruction]:
+    for op in ops:
+        yield op
+        if isinstance(op, If):
+            yield from _walk(op.then_body.operations)
+            yield from _walk(op.else_body.operations)
+        elif isinstance(op, For):
+            yield from _walk(op.body.operations)
+
+
+def _values(values):
+    return ", ".join(map(str, values))
+
+
+def _print_block(ops, indent):
+    for op in ops:
+        if isinstance(op, Operation):
+            expr = f"{op.label()} {_values(op.operands)}".rstrip()
+            yield f"{indent}{op.result} = {expr} : {op.result.format}"
+            continue
+        lhs = f"{_values(op.results)} = " if op.results else ""
+        if isinstance(op, If):
+            yield f"{indent}{lhs}if {op.condition} {{"
+            regions = (op.then_body, op.else_body)
+        else:
+            args = ", ".join(f"{a} = {v}" for a, v in zip(op.arguments, op.initial))
+            yield f"{indent}{lhs}for {op.trip_count} iter_args({args}) {{"
+            regions = (op.body,)
+        for i, region in enumerate(regions):
+            if i:
+                yield f"{indent}}} else {{"
+            yield from _print_block(region.operations, indent + "  ")
+            yield f"{indent}  yield {_values(region.outputs)}".rstrip()
+        types = ", ".join(str(v.format) for v in op.results)
+        suffix = f" : {types}" if types else ""
+        yield f"{indent}}}{suffix}"
+
+
+def _execute(ops, values):
+    for op in ops:
+        if isinstance(op, Operation):
+            values[op.result] = op.evaluate(*(values[v] for v in op.operands))
+            continue
+        if isinstance(op, If):
+            c = op.condition
+            test = COMPARISONS[c.symbol](values[c.left], values[c.right])
+            region = op.then_body if test else op.else_body
+            _execute(region.operations, values)
+            outputs = [values[v] for v in region.outputs]
+        else:
+            outputs = [values[v] for v in op.initial]
+            for _ in range(op.trip_count):
+                values.update(zip(op.arguments, outputs))
+                _execute(op.body.operations, values)
+                outputs = [values[v] for v in op.body.outputs]
+        values.update(zip(op.results, outputs))
+
+
 @dataclass(frozen=True)
 class Kernel:
-    """Represent a compiled straight-line function.
+    """Represent a compiled scalar function.
 
     Parameters
     ----------
@@ -356,25 +478,30 @@ class Kernel:
         Name of the source function.
     inputs : tuple of :class:`~apytypes_hls.Value`
         Parameters in signature order.
-    operations : tuple of :class:`~apytypes_hls.Operation`
-        Instructions in evaluation order, each using inputs or earlier results.
+    operations : tuple
+        Top-level scalar operations, branches and loops in evaluation order.
     output : :class:`~apytypes_hls.Value`
         Returned value. Inspect ``output.format`` without running the function.
     """
 
     name: str
     inputs: tuple[Value, ...]
-    operations: tuple[Operation, ...]
+    operations: tuple[Instruction, ...]
     output: Value
 
     def __str__(self) -> str:
         params = ", ".join(f"{v}: {v.format}" for v in self.inputs)
         lines = [f"func @{self.name}({params}) {{"]
-        for op in self.operations:
-            args = ", ".join(map(str, op.operands))
-            expr = f"{op.label()} {args}".rstrip()
-            lines.append(f"  {op.result} = {expr} : {op.result.format}")
+        lines.extend(_print_block(self.operations, "  "))
         return "\n".join([*lines, f"  return {self.output}", "}"])
+
+    def walk(self) -> Iterator[Instruction]:
+        """Visit each instruction once, descending into both arms and loop bodies."""
+        return _walk(self.operations)
+
+    def scalar_operations(self) -> Iterator[Operation]:
+        """Visit numeric operations in all regions, including untaken branches."""
+        return (op for op in self.walk() if isinstance(op, Operation))
 
     def print_ir(self, *, file: TextIO | None = None) -> None:
         """Print the typed intermediate representation.
@@ -391,10 +518,11 @@ class Kernel:
 
         Returns
         -------
-        collections.Counter
-            Number of instructions for each opcode.
+        dict
+            Number of instructions for each opcode, counting both arms and
+            one copy of each loop body, not the dynamic execution count.
         """
-        return dict(Counter(op.opcode for op in self.operations))
+        return dict(Counter(op.opcode for op in self.walk()))
 
     def draw_graph(self) -> str:
         """Describe the kernel as a dataflow graph.
@@ -407,11 +535,33 @@ class Kernel:
         lines = [f'digraph "{self.name}" {{']
         for v in self.inputs:
             lines.append(f'  "{v}" [shape=box, label="{v} : {v.format}"];')
-        for op in self.operations:
-            v = op.result
-            lines.append(f'  "{v}" [label="{op.label()} : {v.format}"];')
-            for index, src in enumerate(op.operands):
-                lines.append(f'  "{src}" -> "{v}" [label="{index}"];')
+        for index, op in enumerate(self.walk()):
+            if isinstance(op, Operation):
+                v = op.result
+                lines.append(f'  "{v}" [label="{op.label()} : {v.format}"];')
+                for i, src in enumerate(op.operands):
+                    lines.append(f'  "{src}" -> "{v}" [label="{i}"];')
+                continue
+            control = f"control{index}"
+            if isinstance(op, If):
+                lines.append(
+                    f'  "{control}" [shape=diamond, label="if {op.condition}"];'
+                )
+                for src in (op.condition.left, op.condition.right):
+                    lines.append(f'  "{src}" -> "{control}";')
+                regions = [("then", op.then_body), ("else", op.else_body)]
+            else:
+                lines.append(f'  "{control}" [shape=box, label="for {op.trip_count}"];')
+                for arg, init, src in zip(op.arguments, op.initial, op.body.outputs):
+                    lines.append(f'  "{init}" -> "{arg}" [label="init"];')
+                    lines.append(f'  "{src}" -> "{arg}" [label="next"];')
+                regions = [("yield", op.body)]
+            for v in op.results:
+                lines.append(f'  "{v}" [label="{v} : {v.format}"];')
+                lines.append(f'  "{control}" -> "{v}" [style=dashed];')
+            for label, region in regions:
+                for src, v in zip(region.outputs, op.results):
+                    lines.append(f'  "{src}" -> "{v}" [label="{label}"];')
         return "\n".join([*lines, f'  "{self.output}" -> "return";', "}"])
 
     def evaluate(self, **inputs: Scalar) -> Scalar:
@@ -438,9 +588,9 @@ class Kernel:
             x = inputs[v.name]
             if not isinstance(x, (APyFixed, APyFloat)) or scalar_format(x) != v.format:
                 raise ValueError(f"{v.name} must have format {v.format}")
-        for op in self.operations:
-            inputs[op.result.name] = op.evaluate(*(inputs[v.name] for v in op.operands))
-        return inputs[self.output.name]
+        values = {v: inputs[v.name] for v in self.inputs}
+        _execute(self.operations, values)
+        return values[self.output]
 
     def export_cpp(
         self, target: str | None = None, *, allow_flush_to_zero: bool = False
