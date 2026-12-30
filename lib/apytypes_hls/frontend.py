@@ -134,29 +134,32 @@ def compile(
         Map every parameter name to an :class:`~apytypes.APyFixed` or
         :class:`~apytypes.APyFloat` sample, or a :class:`~apytypes_hls.FixedFormat`
         or :class:`~apytypes_hls.FloatFormat`. Sample values are ignored.
-    quantization : QuantizationMode, optional
-        Entry rounding mode for fixed-point casts. Defaults to TRN.
-    overflow : OverflowMode, optional
-        Entry overflow mode for fixed-point casts. Defaults to WRAP.
-    float_quantization : QuantizationMode, optional
+    quantization : :class:`~apytypes.QuantizationMode`, optional
+        Entry rounding mode for fixed-point casts.
+        Defaults to :attr:`~apytypes.QuantizationMode.TRN`.
+    overflow : :class:`~apytypes.OverflowMode`, optional
+        Entry overflow mode for fixed-point casts.
+        Defaults to :attr:`~apytypes.OverflowMode.WRAP`.
+    float_quantization : :class:`~apytypes.QuantizationMode`, optional
         Entry floating-point rounding mode. Defaults to the active APyTypes mode.
 
     Returns
     -------
-    Kernel
+    :class:`~apytypes_hls.Kernel`
         Typed operations and their input and output formats.
 
     Raises
     ------
-    CompileError
+    :exc:`~apytypes_hls.CompileError`
         If the source is unavailable, the input names do not match, or the
         function uses an unsupported construct.
 
     Notes
     -----
     With APyTypes 0.5.1, supply non-default fixed-point settings explicitly.
-    Inline contexts override entry settings and explicit cast arguments take
-    precedence over both.
+    Inline :class:`~apytypes.APyFixedCastContext` and
+    :class:`~apytypes.APyFloatQuantizationContext` blocks override entry
+    settings. Explicit cast arguments take precedence over both.
     """
     if not inspect.isfunction(func):
         raise CompileError("expected a Python function")

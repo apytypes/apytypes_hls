@@ -120,7 +120,7 @@ def test_invalid_division_and_exponent_growth():
     not os.getenv("AC_FLOAT_INCLUDE"), reason="set AC_FLOAT_INCLUDE for HLSLibs headers"
 )
 def test_c_simulation(tmp_path):
-    """Compare numeric results, not the incompatible AC and APyFloat encodings."""
+    """Compare values because AC and :class:`~apytypes.APyFloat` encodings differ."""
     source = ["#include <iostream>", "#include <iomanip>"]
     calls = ["int main() {", "std::cout << std::setprecision(17);"]
     expected = []

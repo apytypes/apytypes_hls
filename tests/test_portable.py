@@ -236,27 +236,41 @@ def test_host_simulation(tmp_path, target, force_c99):
     assert list(map(int, actual.split())) == expected
 
 
+def _rtl_kernel(target, case):
+    def filter_step_uniform(x, a, b):
+        # APyFixed widens products. Narrow before adding so both binary
+        # operations take two operands in the same 8-bit format.
+        p = (x * a).cast(int_bits=3, frac_bits=5)
+        return (p + b).cast(int_bits=3, frac_bits=5)
+
+    def multiply_add(x, y, z):
+        return x * y + z
+
+    if case == "mixed":
+        return filter_kernel()
+    if case == "uniform":
+        return hls.compile(
+            filter_step_uniform, inputs=dict.fromkeys(("x", "a", "b"), F(3, 5))
+        )
+    fmt = hls.FloatFormat(6, 12, 10) if target == "bambu" else hls.FloatFormat(8, 23)
+    return hls.compile(multiply_add, inputs={"x": fmt, "y": fmt, "z": fmt})
+
+
 @pytest.mark.parametrize("target", TARGETS)
-def test_rtl_generation(tmp_path, target):
+@pytest.mark.parametrize("case", ["mixed", "uniform", "float"])
+def test_rtl_generation(tmp_path, target, case):
     """Run the real tools if installed. Host simulation does not substitute for RTL."""
     if target == "bambu" and not shutil.which("bambu"):
         pytest.skip("bambu not installed")
     if target == "dynamatic" and not os.getenv("DYNAMATIC_DIR"):
         pytest.skip("set DYNAMATIC_DIR to run Dynamatic")
 
-    def multiply_add(x, y, z):
-        return x * y + z
-
-    fmt = hls.FloatFormat(6, 12, 10) if target == "bambu" else hls.FloatFormat(8, 23)
-    floating = hls.compile(multiply_add, inputs={"x": fmt, "y": fmt, "z": fmt})
-    for kernel in (filter_kernel(), floating):
-        directory = tmp_path / kernel.name
-        directory.mkdir()
-        for filename, contents in kernel.export_project(target).items():
-            (directory / filename).write_text(contents, encoding="utf-8", newline="\n")
-        subprocess.run(["sh", "run.sh"], cwd=directory, check=True, timeout=300)
-        # Library components alone do not prove that the top level was emitted.
-        rtl = directory / (
-            f"{kernel.name}.v" if target == "bambu" else f"out/hdl/{kernel.name}.vhd"
-        )
-        assert rtl.is_file() and rtl.stat().st_size > 0, f"Missing or empty RTL: {rtl}"
+    kernel = _rtl_kernel(target, case)
+    for filename, contents in kernel.export_project(target).items():
+        (tmp_path / filename).write_text(contents, encoding="utf-8", newline="\n")
+    subprocess.run(["sh", "run.sh"], cwd=tmp_path, check=True, timeout=300)
+    # Library components alone do not prove that the top level was emitted.
+    rtl = tmp_path / (
+        f"{kernel.name}.v" if target == "bambu" else f"out/hdl/{kernel.name}.vhd"
+    )
+    assert rtl.is_file() and rtl.stat().st_size > 0, f"Missing or empty RTL: {rtl}"

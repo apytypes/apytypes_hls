@@ -116,8 +116,13 @@ directory to generate RTL:
 
 * For `Bambu <https://docs.bambuhls.eu/d8/da6/bambu_overview.html>`_,
   put ``bambu`` on your path. The default fixed-point project uses a
-  ``.cpp`` file and Bambu's Algorithmic C headers. The script selects the
-  top function with ``--top-fname``. On Ubuntu 24.04, install ``g++-multilib`` for the
+  ``.cpp`` file and Bambu's Algorithmic C headers. Unlike the generic C++
+  example above, the Bambu function writes to a final ``ac_fixed`` reference:
+  declare ``ac_fixed<8, 3, true> result;`` and call ``filter_step(x, a, b, result);``.
+  This avoids a hidden return parameter that Bambu 2024.10 cannot analyze.
+  The launcher uses ``--generate-interface=INFER`` to expose scalar ports at
+  their declared widths instead of a memory interface.
+  On Ubuntu 24.04, install ``g++-multilib`` for the
   32-bit headers used by Bambu 2024.10's bundled compiler.
 * For `Dynamatic <https://epfl-lap.github.io/dynamatic/UserGuide/CommandReference.html>`_,
   set ``DYNAMATIC_DIR`` to the absolute path of the built repository containing
@@ -206,9 +211,11 @@ directory to enable Algorithmic C simulation with a C++14 compiler. Run
 The host tests use Clang for ``_BitInt`` and a C99 compiler for portable C.
 
 The RTL workflow installs Bambu and builds Dynamatic in separate Linux jobs.
-Each job runs the filter and floating-point multiply-add launchers and checks for
-nonempty top-level Verilog (Bambu) or VHDL (Dynamatic). To run just these
-checks locally after configuring the tools as above:
+Each job independently synthesizes the mixed-width filter, a filter with
+8-bit operands for both the multiply and the add, and a floating-point
+multiply-add. The 8-bit filter casts the full product back to 8 bits before
+addition. Each test checks for nonempty top-level Verilog (Bambu) or VHDL
+(Dynamatic). To run just these checks locally after configuring the tools:
 
 .. code-block:: console
 

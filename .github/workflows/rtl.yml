@@ -18,8 +18,8 @@ jobs:
       matrix:
         target: [bambu, dynamatic]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
           cache: pip
@@ -29,7 +29,7 @@ jobs:
 
       - name: Cache the Bambu download
         if: matrix.target == 'bambu'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/bambu.AppImage
           key: bambu-2024.10-linux-x86_64
@@ -62,7 +62,7 @@ jobs:
       - name: Check out Dynamatic
         id: dynamatic
         if: matrix.target == 'dynamatic'
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: EPFL-LAP/dynamatic
           ref: 66a799c46b6dfc4987d89a800add1ceb04b5855a
@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
       - name: Cache compiled Dynamatic objects
         if: matrix.target == 'dynamatic'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/ccache
           key: dynamatic-ubuntu-24.04-${{ steps.dynamatic.outputs.commit }}
@@ -93,4 +93,4 @@ jobs:
           else
             test -x "${DYNAMATIC_DIR:?}/bin/dynamatic"
           fi
-          python -m pytest -vs 'tests/test_portable.py::test_rtl_generation[${{ matrix.target }}]'
+          python -m pytest -vs tests/test_portable.py::test_rtl_generation -k '${{ matrix.target }}'

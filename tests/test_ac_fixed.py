@@ -38,7 +38,11 @@ def test_default_and_target_selection():
     files = kernel.export_project("bambu")
     assert files["datapath.cpp"] == kernel.export_cpp("bambu")
     assert 'extern "C"' in files["datapath.cpp"]
+    assert "void datapath(" in files["datapath.cpp"]
+    assert "ac_fixed<3, 2, true>& vvout)" in files["datapath.cpp"]
+    assert "vvout = vv" in files["datapath.cpp"]
     assert "bambu datapath.cpp --top-fname=datapath --std=c++14" in files["run.sh"]
+    assert "--generate-interface=INFER" in files["run.sh"]
     assert kernel.export_project("bambu", force_c99=True)[
         "datapath.c"
     ] == kernel.export_c("bambu")
@@ -124,7 +128,8 @@ def test_c_simulation(tmp_path):
         )
         name = f"test_{q.name}_{o.name}"
         source.append(replace(kernel, name=name).export_cpp("bambu"))
-        calls.append(f"std::cout << {name}(x, y).slc<3>(0).to_uint() % 8 << ' ';")
+        calls.append(f"{name}(x, y, out);")
+        calls.append("std::cout << out.slc<3>(0).to_uint() % 8 << ' ';")
     source.append("""
         int main() {
             auto w = wide(0);
@@ -133,6 +138,7 @@ def test_c_simulation(tmp_path):
                 for (int j = 0; j < 8; ++j) {
                     ac_fixed<4, 2> x;
                     ac_fixed<3, 2> y;
+                    ac_fixed<3, 2> out;
                     x.set_slc(0, ac_int<4, false>(i));
                     y.set_slc(0, ac_int<3, false>(j));
     """)

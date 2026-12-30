@@ -43,7 +43,7 @@ class CompileError(ValueError):
     ----------
     message : str
         Explanation of the failure.
-    location : SourceLocation, optional
+    location : :class:`~apytypes_hls.SourceLocation`, optional
         Offending expression, or None when no source location is known.
     """
 
@@ -54,7 +54,7 @@ class CompileError(ValueError):
 
 @dataclass(frozen=True)
 class FixedFormat:
-    """Describe a signed fixed-point number.
+    """Describe the signed fixed-point format of an :class:`~apytypes.APyFixed`.
 
     Parameters
     ----------
@@ -79,12 +79,12 @@ class FixedFormat:
 
         Parameters
         ----------
-        value : APyFixed
+        value : :class:`~apytypes.APyFixed`
             Scalar to inspect.
 
         Returns
         -------
-        FixedFormat
+        :class:`~apytypes_hls.FixedFormat`
             Format independent of the stored value.
         """
         return cls(value.int_bits, value.frac_bits)
@@ -104,7 +104,7 @@ class FixedFormat:
 
         Returns
         -------
-        APyFixed
+        :class:`~apytypes.APyFixed`
             Value with the supplied encoding.
         """
         return APyFixed(raw, int_bits=self.int_bits, frac_bits=self.frac_bits)
@@ -119,8 +119,9 @@ class FixedFormat:
 
         Returns
         -------
-        APyFixed
-            Value converted by ``APyFixed.from_float``.
+        :class:`~apytypes.APyFixed`
+            Value converted by
+            :meth:`APyFixed.from_float <apytypes.APyFixed.from_float>`.
         """
         return APyFixed.from_float(number, self.int_bits, self.frac_bits)
 
@@ -130,7 +131,7 @@ class FixedFormat:
 
 @dataclass(frozen=True)
 class FloatFormat:
-    """Describe a floating-point number with one sign bit.
+    """Describe the format of an :class:`~apytypes.APyFloat` with one sign bit.
 
     Parameters
     ----------
@@ -165,12 +166,12 @@ class FloatFormat:
 
         Parameters
         ----------
-        value : APyFloat
+        value : :class:`~apytypes.APyFloat`
             Scalar to inspect.
 
         Returns
         -------
-        FloatFormat
+        :class:`~apytypes_hls.FloatFormat`
             Format independent of the stored value.
         """
         return cls(value.exp_bits, value.man_bits, value.bias)
@@ -190,7 +191,7 @@ class FloatFormat:
 
         Returns
         -------
-        APyFloat
+        :class:`~apytypes.APyFloat`
             Value with the supplied encoding.
         """
         return APyFloat.from_bits(raw, self.exp_bits, self.man_bits, self.bias)
@@ -205,7 +206,7 @@ class FloatFormat:
 
         Returns
         -------
-        APyFloat
+        :class:`~apytypes.APyFloat`
             Value rounded to nearest with ties to even.
         """
         return APyFloat.from_float(number, self.exp_bits, self.man_bits, self.bias)
@@ -226,13 +227,14 @@ def scalar_format(value: Scalar) -> Format:
 
 @dataclass(frozen=True)
 class Value:
-    """Name a kernel input or operation result.
+    """Name an input to a :class:`~apytypes_hls.Kernel` or the result of an
+    :class:`~apytypes_hls.Operation`.
 
     Parameters
     ----------
     name : str
         Unique identifier within the kernel.
-    format : FixedFormat or FloatFormat
+    format : :class:`~apytypes_hls.FixedFormat` or :class:`~apytypes_hls.FloatFormat`
         Numerical representation of the value.
     """
 
@@ -271,17 +273,17 @@ class Operation:
     ----------
     opcode : str
         Operation name, such as ``mul`` or ``fcast``.
-    operands : tuple of Value
+    operands : tuple of :class:`~apytypes_hls.Value`
         Inputs in evaluation order.
-    result : Value
+    result : :class:`~apytypes_hls.Value`
         Named result with its inferred format.
-    location : SourceLocation
+    location : :class:`~apytypes_hls.SourceLocation`
         Expression that produced this instruction.
     immediate : int, optional
         Raw constant bits or a signed shift distance.
-    quantization : QuantizationMode, optional
+    quantization : :class:`~apytypes.QuantizationMode`, optional
         Effective rounding mode for arithmetic or conversion.
-    overflow : OverflowMode, optional
+    overflow : :class:`~apytypes.OverflowMode`, optional
         Effective overflow policy for a fixed-point cast.
     """
 
@@ -314,12 +316,12 @@ class Operation:
 
         Parameters
         ----------
-        *args : APyFixed or APyFloat
+        *args : :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
             One scalar per operand.
 
         Returns
         -------
-        APyFixed or APyFloat
+        :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
             Result in the inferred format.
         """
         fmt = self.result.format
@@ -352,11 +354,11 @@ class Kernel:
     ----------
     name : str
         Name of the source function.
-    inputs : tuple of Value
+    inputs : tuple of :class:`~apytypes_hls.Value`
         Parameters in signature order.
-    operations : tuple of Operation
+    operations : tuple of :class:`~apytypes_hls.Operation`
         Instructions in evaluation order, each using inputs or earlier results.
-    output : Value
+    output : :class:`~apytypes_hls.Value`
         Returned value. Inspect ``output.format`` without running the function.
     """
 
@@ -417,13 +419,13 @@ class Kernel:
 
         Parameters
         ----------
-        **inputs : APyFixed or APyFloat
+        **inputs : :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
             Scalar values keyed by parameter name.
 
         Returns
         -------
-        APyFixed or APyFloat
-            Kernel result computed by APyTypes.
+        :class:`~apytypes.APyFixed` or :class:`~apytypes.APyFloat`
+            Result computed by APyTypes.
 
         Raises
         ------
@@ -465,7 +467,7 @@ class Kernel:
 
         Raises
         ------
-        CompileError
+        :exc:`~apytypes_hls.CompileError`
             If the target cannot represent the kernel.
         ValueError
             If the target is unknown.
@@ -500,7 +502,7 @@ class Kernel:
 
         Raises
         ------
-        CompileError
+        :exc:`~apytypes_hls.CompileError`
             If a format, operation or policy is unsupported.
         ValueError
             If the target is unknown.
@@ -529,7 +531,7 @@ class Kernel:
 
         Raises
         ------
-        CompileError
+        :exc:`~apytypes_hls.CompileError`
             If the selected backend cannot represent the kernel.
         ValueError
             If the target is unknown.

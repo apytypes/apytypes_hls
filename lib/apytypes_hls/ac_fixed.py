@@ -55,12 +55,17 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         raise CompileError("ac_fixed cannot export floating-point ports")
 
     lines = ["#include <ac_fixed.h>", ""]
+    params = [f"{_type(v.format)} {v.name}" for v in kernel.inputs]
+    result_type = _type(kernel.output.format)
     if target == "catapult":
         lines.append("#pragma hls_design top")
     if target == "bambu":
+        # A class return adds an unnamed ABI parameter (P0) that Bambu
+        # 2024.10 cannot match to a port during interface analysis.
         lines.append('extern "C"')
-    params = ", ".join(f"{_type(v.format)} {v.name}" for v in kernel.inputs)
-    lines.append(f"{_type(kernel.output.format)} {kernel.name}({params}) {{")
+        params.append(f"{result_type}& {prefix}out")
+        result_type = "void"
+    lines.append(f"{result_type} {kernel.name}({', '.join(params)}) {{")
     names = {v: v.name for v in kernel.inputs}
     for op in kernel.operations:
         args = [names[v] for v in op.operands]
@@ -86,4 +91,5 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                 f"unsupported ac_fixed operation: {op.opcode}", op.location
             )
         lines.append(f"{decl} = {expr};")
-    return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""])
+    result = f"{prefix}out =" if target == "bambu" else "return"
+    return "\n".join([*lines, f"    {result} {names[kernel.output]};", "}", ""])

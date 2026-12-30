@@ -14,23 +14,6 @@ extensions = [
 intersphinx_mapping = {"apytypes": ("https://apytypes.org/", None)}
 napoleon_google_docstring = False
 napoleon_preprocess_types = True
-napoleon_type_aliases = {
-    name: f":class:`~apytypes.{name}`"
-    for name in ("APyFixed", "APyFloat", "QuantizationMode", "OverflowMode")
-}
-napoleon_type_aliases.update(
-    {
-        name: f":class:`~apytypes_hls.{name}`"
-        for name in (
-            "FixedFormat",
-            "FloatFormat",
-            "Kernel",
-            "Operation",
-            "Value",
-            "SourceLocation",
-        )
-    }
-)
 html_theme = "furo"
 html_title = f"{project} {release}"
 html_baseurl = "https://apytypes.github.io/apytypes_hls/"

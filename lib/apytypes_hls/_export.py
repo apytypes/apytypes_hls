@@ -33,7 +33,9 @@ def _source(kernel: Kernel, target: str, force_c99: bool) -> tuple[str, str, str
         source, options = emit_float(kernel, target)
         return source, filename, options
     if target == "bambu" and not force_c99 and not ac_fixed.needs_c99(kernel):
-        return ac_fixed.emit_cpp(kernel, target), f"{kernel.name}.cpp", "--std=c++14"
+        # Infer scalar AC ports instead of a memory bus for the reference.
+        options = "--std=c++14 --generate-interface=INFER"
+        return ac_fixed.emit_cpp(kernel, target), f"{kernel.name}.cpp", options
     return portable.emit_c(kernel, target, force_c99=force_c99), filename, ""
 
 
