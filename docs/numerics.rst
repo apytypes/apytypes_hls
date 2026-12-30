@@ -4,8 +4,9 @@ Formats, casts and rounding
 What the compiler accepts
 -------------------------
 
-Write a function with named scalar inputs and a single
-:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat`, Boolean or integer result.
+Write a function with named scalar inputs. Return an
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat`, Boolean, integer
+or a nonempty tuple of such results.
 Local assignments, unary signs, ``+``, ``-``,
 ``*``, ``/`` and ``.cast()`` work for both numeric families. Python
 numbers in binary expressions convert to the other operand's format first.
@@ -134,6 +135,53 @@ Python. For a stable loop the compiler repeats three copies of the body
 twice and emits the final iteration separately. It does not reassociate
 the arithmetic. :meth:`~apytypes_hls.Kernel.operation_counts` counts those
 four copies, not seven executions.
+
+Structured bindings and iterators
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Tuple assignment evaluates the entire right-hand side before rebinding
+names. For example, ``x, y = y, x`` swaps two values. Nest tuple or list
+targets, use a single starred target per level, or index a tuple with
+a static integer. Lists here are fixed sequences, not mutable memories.
+When tuples meet at a branch, their shapes must agree. Each pair of
+corresponding elements widens independently.
+
+.. doctest::
+
+   >>> import apytypes_hls as hls
+   >>> def find(x, y, wanted):
+   ...     for i, (a, b) in enumerate(zip((x, y), reversed((x, y))), start=1):
+   ...         match a, b:
+   ...             case (0, _) | (_, 0):
+   ...                 continue
+   ...             case (value, other) if value == wanted:
+   ...                 return i, (value, other)
+   ...     return 0, (x, y)
+   >>> kernel = hls.compile(find, inputs={"x": int, "y": int, "wanted": int})
+   >>> kernel.evaluate(x=3, y=5, wanted=5)
+   (2, (5, 3))
+
+``match`` evaluates the subject once. Cases run in order; a guard runs
+only after its pattern matches. The first successful case wins. Supported
+patterns include numeric and Boolean literals, captures, ``_``, ``as``,
+alternatives (``|``) and nested sequences with an optional starred capture.
+Class and mapping patterns are not supported.
+
+Use ``enumerate`` with an optional integer start, ``zip`` with any number
+of bounded inputs, and ``reversed`` on a range or fixed sequence. As in
+Python, ``reversed`` cannot consume a ``zip`` or ``enumerate`` iterator.
+``zip`` stops at the shortest input; ``strict=True`` requires provably equal
+lengths. Nontrivial unroll factors in a zip must agree. Range-based loops
+can retain an induction variable. Fixed sequences specialize each iteration
+so elements can have different formats. You can also unpack an iterator
+directly into targets when its length is static.
+
+Replay preserves nested tuple results. :attr:`~apytypes_hls.Kernel.outputs`
+lists the scalar leaves from left to right. For tuple results, generated
+functions return ``void`` and append one output parameter per leaf
+(C pointers or C++ references). XLS concatenates the raw bits with the
+first leaf in the most significant bits. Scalar return conventions are
+unchanged.
 
 Runtime loop bounds
 ~~~~~~~~~~~~~~~~~~~

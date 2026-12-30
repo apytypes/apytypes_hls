@@ -1,6 +1,6 @@
 """Fixed-point C with portable unsigned words or exact-width Clang integers."""
 
-from ._c_common import emit_block, temporary_prefix
+from ._c_common import emit_block, finish, output_ports, temporary_prefix
 from ._fixed_common import integer_rounding
 from .ir import BoolFormat, CompileError, FloatFormat, IndexFormat, Kernel, Operation
 
@@ -203,8 +203,10 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
             return "long long"
         return "bool" if isinstance(fmt, BoolFormat) else ctype(fmt.bits)
 
-    params = ", ".join(f"{port(v.format)} {v.name}" for v in kernel.inputs) or "void"
-    out = kernel.output.format
+    params = [f"{port(v.format)} {v.name}" for v in kernel.inputs]
+    result_type, destinations = output_ports(
+        kernel, prefix, params, lambda v: port(v.format), cpp=False
+    )
     lines = [
         f"/* {target}: {kernel.name}.c; ports contain raw two's-complement bits. */",
         "#include <stdint.h>",
@@ -213,7 +215,7 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         "#ifdef __cplusplus",
         'extern "C"',
         "#endif",
-        f"{port(out)} {kernel.name}({params}) {{",
+        f"{result_type} {kernel.name}({', '.join(params) or 'void'}) {{",
     ]
     names = {}
     for i, v in enumerate(kernel.inputs):
@@ -246,11 +248,16 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
         scalar,
         emitter.compare,
     )
-    result = names[kernel.output]
-    if (
-        not isinstance(out, (BoolFormat, IndexFormat))
-        and not bitint
-        and out.bits < emitter.word
-    ):
-        result += f" & {_hex((1 << out.bits) - 1)}"
-    return "\n".join([*lines, *emitter.lines, f"    return {result};", "}", ""])
+
+    def output(v):
+        result = names[v]
+        out = v.format
+        if (
+            not isinstance(out, (BoolFormat, IndexFormat))
+            and not bitint
+            and out.bits < emitter.word
+        ):
+            result += f" & {_hex((1 << out.bits) - 1)}"
+        return result
+
+    return finish(kernel, [*lines, *emitter.lines], destinations, output)

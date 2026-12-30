@@ -176,6 +176,29 @@ an index must be static, for example in a fixed-point shift or cast width.
 loop, and `return` exits the whole kernel. This also applies inside an
 unrolled group. A loop's `else` runs only on normal exhaustion.
 
+### Tuples, pattern matching and iterators
+
+Use tuple assignment to swap values without a temporary. Nested unpacking
+also works in loop targets. `match` evaluates its subject once and executes
+the first matching case whose guard passes.
+
+```python
+def route(x, y, mode):
+    for i, (a, b) in enumerate(zip(range(3), reversed(range(3)))):
+        match mode:
+            case 0 if a < b:
+                x, y = y, x
+            case 1 | 2 if i == mode:
+                return y, x
+    return x, y
+```
+
+`zip` stops at the shortest input. Combine these iterators with static
+ranges, capped runtime ranges and fixed tuples. Tuple results keep their
+structure in Python; `kernel.outputs` lists the scalar hardware outputs in
+order. See [structured bindings and iterators](docs/numerics.rst) for
+supported patterns and output conventions.
+
 ### Integer ports and runtime loop bounds
 
 ```python

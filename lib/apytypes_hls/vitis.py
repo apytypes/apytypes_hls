@@ -2,7 +2,7 @@
 
 from apytypes import QuantizationMode
 
-from ._c_common import emit_block, temporary_prefix
+from ._c_common import emit_block, finish, output_ports, temporary_prefix
 from .ir import (
     BoolFormat,
     CompileError,
@@ -99,11 +99,14 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
         )
     names = {v: v.name for v in kernel.inputs}
     prefix = temporary_prefix(kernel, reserved=reserved)
-    params = ", ".join(f"{_type(v.format)} {v.name}" for v in kernel.inputs)
+    params = [f"{_type(v.format)} {v.name}" for v in kernel.inputs]
+    result_type, destinations = output_ports(
+        kernel, prefix, params, lambda v: _type(v.format)
+    )
     lines = [
         *headers,
         "",
-        f"{_type(kernel.output.format)} {kernel.name}({params}) {{",
+        f"{result_type} {kernel.name}({', '.join(params)}) {{",
     ]
 
     def scalar(op, name, args):
@@ -142,4 +145,4 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
         lines.append(f"{decl} = {expr};")
 
     emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
-    return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""])
+    return finish(kernel, lines, destinations, names.__getitem__)

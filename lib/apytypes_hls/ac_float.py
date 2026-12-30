@@ -1,7 +1,7 @@
 """Algorithmic C floating-point export for finite, normal arithmetic."""
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import emit_block, temporary_prefix
+from ._c_common import emit_block, finish, output_ports, temporary_prefix
 from .ir import (
     BoolFormat,
     CompileError,
@@ -67,7 +67,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         if not isinstance(op.result.format, IndexFormat)
     }
     types.update((v, _type(v.format)) for v in kernel.inputs)
-    params = ", ".join(f"{types[v]} {v.name}" for v in kernel.inputs)
+    params = [f"{types[v]} {v.name}" for v in kernel.inputs]
     lines = [
         "#include <ac_float.h>",
         "// Numeric ac_float ports, not packed APyFloat bits. Use finite normal",
@@ -76,8 +76,10 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     ]
     if target == "catapult":
         lines.append("#pragma hls_design top")
-    result_type = types.get(kernel.output) or _type(kernel.output.format)
-    lines.append(f"{result_type} {kernel.name}({params}) {{")
+    result_type, destinations = output_ports(
+        kernel, prefix, params, lambda v: types.get(v) or _type(v.format)
+    )
+    lines.append(f"{result_type} {kernel.name}({', '.join(params)}) {{")
     names = {v: v.name for v in kernel.inputs}
     zero_constants = set()
 
@@ -117,4 +119,4 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         lines.append(f"    {decl} = {expr};")
 
     emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
-    return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""])
+    return finish(kernel, lines, destinations, names.__getitem__)

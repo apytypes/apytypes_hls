@@ -183,8 +183,22 @@ def _vectors():
                     break
         return steps
 
+    def paired(x, n):
+        y = x
+        for i, (a, b) in enumerate(
+            zip(reversed(hls.range(n, 0, -2, max_tripcount=7, unroll=2)), range(5)), 1
+        ):
+            match i:
+                case 1 | 3 if a > b:
+                    x, y = y, (x + a).cast(3, 1)
+                case 4:
+                    break
+                case _:
+                    x = (x - b).cast(3, 1)
+        return (x - y).cast(3, 1)
+
     fmt = F(3, 1)
-    for fn in (bounded, count):
+    for fn in (bounded, count, paired):
         kernel = hls.compile(fn, inputs={"x": fmt, "n": hls.IndexFormat(0, 15)})
         cases = []
         for x, n in product(range(16), repeat=2):
@@ -202,10 +216,20 @@ def _vectors():
     def select(x, y):
         return x if x < y else y
 
+    def sorted_pair(x, y):
+        if x > y:
+            return y, x, True
+        return x, y, False
+
     def enabled(x, flag):
         return (flag and -1 <= x < 1) or (not flag and x != 0)
 
     fmt = F(2, 2)
+    cases = []
+    for i, j in product(range(16), repeat=2):
+        a, b, swapped = sorted_pair(fmt.from_bits(i), fmt.from_bits(j))
+        cases.append(((i, j), (a.to_bits() << 5) | (b.to_bits() << 1) | swapped))
+    yield hls.compile(sorted_pair, inputs={"x": fmt, "y": fmt}), cases
     yield (
         hls.compile(enabled, inputs={"x": fmt, "flag": True}),
         [
@@ -294,7 +318,15 @@ def test_host_simulation(tmp_path, target, force_c99):
         name = f"kernel_{index}"
         source.append(replace(kernel, name=name).export_c(target, force_c99=force_c99))
         args = ", ".join(["x", "y"][: len(kernel.inputs)])
-        calls.append(f"case {index}: result = {name}({args}); break;")
+        if kernel.name == "sorted_pair":
+            word = "uint32_t" if force_c99 else "unsigned _BitInt(4)"
+            calls.append(
+                f"case {index}: {{ {word} a, b; bool swapped; "
+                f"{name}({args}, &a, &b, &swapped); "
+                "result = ((unsigned)a << 5) | ((unsigned)b << 1) | swapped; break; }"
+            )
+        else:
+            calls.append(f"case {index}: result = {name}({args}); break;")
         for raw, bits in cases:
             vectors.append(f"{index} {raw[0]} {raw[1] if len(raw) > 1 else 0}")
             expected.append(bits)
@@ -371,7 +403,7 @@ def test_rtl_generation(tmp_path, target, case):
 
 def _xls_testbench(kernel, cases):
     """Drive exact-width raw inputs and fail on mismatches, including unknown bits."""
-    width = kernel.output.format.bits
+    width = sum(v.format.bits for v in kernel.outputs)
     lines = ["module tb;", f"wire [{width - 1}:0] result;"]
     for v in kernel.inputs:
         lines.append(f"reg [{v.format.bits - 1}:0] {v.name};")

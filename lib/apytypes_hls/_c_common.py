@@ -32,7 +32,7 @@ _RESERVED = set(
 
 def temporary_prefix(kernel: Kernel, *, reserved: set[str]) -> str:
     """Keep the external names and allocate a disjoint namespace for temporaries."""
-    for v in (*kernel.inputs, kernel.output):
+    for v in (*kernel.inputs, *kernel.outputs):
         if isinstance(v.format, IndexFormat) and v.format.bits > 64:
             raise CompileError(f"C/C++ integer port {v} exceeds signed 64-bit range")
     names = [kernel.name, *(v.name for v in kernel.inputs)]
@@ -49,6 +49,25 @@ def temporary_prefix(kernel: Kernel, *, reserved: set[str]) -> str:
     while any(name.startswith(prefix) for name in names):
         prefix += "v"
     return prefix
+
+
+def output_ports(kernel, prefix, params, port, *, cpp=True, reference=False):
+    """Keep scalar returns; flatten tuple leaves to distinct output parameters."""
+    multiple = isinstance(kernel.output, tuple)
+    if not multiple and not reference:
+        return port(kernel.output), ["return"]
+    destinations = []
+    for i, v in enumerate(kernel.outputs):
+        name = f"{prefix}out{i}" if multiple else f"{prefix}out"
+        params.append(f"{port(v)}& {name}" if cpp else f"{port(v)} *{name}")
+        destinations.append(f"{name} =" if cpp else f"*{name} =")
+    return "void", destinations
+
+
+def finish(kernel, lines, destinations, expression):
+    for dest, value in zip(destinations, kernel.outputs):
+        lines.append(f"    {dest} {expression(value)};")
+    return "\n".join([*lines, "}", ""])
 
 
 def _comparison(condition, names, location):

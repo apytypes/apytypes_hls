@@ -510,6 +510,20 @@ def _values(values):
     return ", ".join(map(str, values))
 
 
+def _map_tuple(value, fn):
+    if isinstance(value, tuple):
+        return tuple(_map_tuple(v, fn) for v in value)
+    return fn(value)
+
+
+def _leaves(value):
+    if isinstance(value, tuple):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
 def _print_block(ops, indent):
     for op in ops:
         if isinstance(op, Operation):
@@ -594,20 +608,25 @@ class Kernel:
         Parameters in signature order.
     operations : tuple
         Top-level scalar operations, branches and loops in evaluation order.
-    output : :class:`~apytypes_hls.Value`
-        Returned value. Inspect ``output.format`` without running the function.
+    output : Value or tuple
+        Returned value or nested tuple of scalar values.
     """
 
     name: str
     inputs: tuple[Value, ...]
     operations: tuple[Instruction, ...]
-    output: Value
+    output: Value | tuple
+
+    @property
+    def outputs(self) -> tuple[Value, ...]:
+        """Scalar output ports in left-to-right order, including nested tuples."""
+        return tuple(_leaves(self.output))
 
     def __str__(self) -> str:
         params = ", ".join(f"{v}: {v.format}" for v in self.inputs)
         lines = [f"func @{self.name}({params}) {{"]
         lines.extend(_print_block(self.operations, "  "))
-        return "\n".join([*lines, f"  return {self.output}", "}"])
+        return "\n".join([*lines, f"  return {_values(self.outputs)}", "}"])
 
     def walk(self) -> Iterator[Instruction]:
         """Visit each instruction once, descending into both arms and loop bodies."""
@@ -692,9 +711,12 @@ class Kernel:
             for label, region in regions:
                 for src, v in zip(region.outputs, op.results):
                     lines.append(f'  "{src}" -> "{v}" [label="{label}"];')
-        return "\n".join([*lines, f'  "{self.output}" -> "return";', "}"])
+        for index, value in enumerate(self.outputs):
+            label = f' [label="{index}"]' if isinstance(self.output, tuple) else ""
+            lines.append(f'  "{value}" -> "return"{label};')
+        return "\n".join([*lines, "}"])
 
-    def evaluate(self, **inputs: Scalar) -> Scalar:
+    def evaluate(self, **inputs: Scalar) -> Scalar | tuple:
         """Replay the IR using the recorded arithmetic modes.
 
         Parameters
@@ -704,8 +726,8 @@ class Kernel:
 
         Returns
         -------
-        APyFixed, APyFloat, bool or int
-            Result computed by the kernel.
+        APyFixed, APyFloat, bool, int or tuple
+            Result computed by the kernel, preserving tuple structure.
 
         Raises
         ------
@@ -727,7 +749,7 @@ class Kernel:
                 raise ValueError(f"{v.name} must have format {v.format}")
         values = {v: inputs[v.name] for v in self.inputs}
         _execute(self.operations, values)
-        return values[self.output]
+        return _map_tuple(self.output, values.__getitem__)
 
     def export_cpp(
         self, target: str | None = None, *, allow_flush_to_zero: bool = False
@@ -750,6 +772,8 @@ class Kernel:
         -------
         str
             Typed C++ or the selected tool's C++-compatible C source.
+            Tuple returns use one output reference per leaf in C++ or
+            one pointer per leaf in C, in :attr:`outputs` order.
             TrueFloat also requires the flags from :meth:`export_project`.
 
         Raises
@@ -784,7 +808,8 @@ class Kernel:
         -------
         str
             C with raw integer ports for fixed point, or C
-            with floating-point ports. For TrueFloat, use the accompanying
+            with floating-point ports. Tuple results use one pointer per
+            leaf in :attr:`outputs` order. For TrueFloat, use the accompanying
             options from :meth:`export_project` to synthesize the custom format.
 
         Raises
@@ -807,6 +832,7 @@ class Kernel:
             A package with one top function. Fixed-point and integer ports carry
             two's-complement bits; Boolean ports carry one bit. Branches
             become selects and bounded loops are fully expanded.
+            Tuple results concatenate :attr:`outputs` most significant first.
             Reserved names (including the output port ``out``) receive
             trailing underscores to keep the generated names distinct.
 

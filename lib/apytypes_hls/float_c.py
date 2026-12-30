@@ -4,7 +4,7 @@ import math
 
 from apytypes import QuantizationMode
 
-from ._c_common import emit_block, temporary_prefix
+from ._c_common import emit_block, finish, output_ports, temporary_prefix
 from .ir import BoolFormat, CompileError, FloatFormat, IndexFormat, Kernel, Operation
 
 _BINARY = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
@@ -72,7 +72,8 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
             return "long long"
         return "bool" if isinstance(v.format, BoolFormat) else ctype
 
-    params = ", ".join(f"{port(v)} {v.name}" for v in kernel.inputs) or "void"
+    params = [f"{port(v)} {v.name}" for v in kernel.inputs]
+    result_type, destinations = output_ports(kernel, prefix, params, port, cpp=False)
     lines = [
         comment,
         "#include <stdbool.h>",
@@ -80,7 +81,7 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
         "#ifdef __cplusplus",
         'extern "C"',
         "#endif",
-        f"{port(kernel.output)} {kernel.name}({params}) {{",
+        f"{result_type} {kernel.name}({', '.join(params) or 'void'}) {{",
     ]
     names = {v: v.name for v in kernel.inputs}
 
@@ -100,4 +101,4 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
         lines.append(f"    {ctype} {name} = {expr};")
 
     emit_block(kernel, lines, names, prefix, lambda v: ctype, scalar)
-    return "\n".join([*lines, f"    return {names[kernel.output]};", "}", ""]), options
+    return finish(kernel, lines, destinations, names.__getitem__), options

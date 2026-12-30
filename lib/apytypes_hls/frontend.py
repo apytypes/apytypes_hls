@@ -43,6 +43,8 @@ from .ir import (
     Region,
     SourceLocation,
     Value,
+    _leaves,
+    _map_tuple,
     float_binary,
     scalar_format,
 )
@@ -138,6 +140,9 @@ _SYMBOLS = (
     *_CONSTRUCTORS,
     range,
     hls_range,
+    enumerate,
+    zip,
+    reversed,
     max_iterations,
     sys.modules[__package__],
     APyFixedCastContext,
@@ -298,14 +303,50 @@ def compile(
     )
     frontend.env.update(static)
     flow = frontend.block(definition.body)
-    result = flow.value
-    if type(result) is int:
-        result = frontend.index_operand(definition, result, frontend.ops)
-    if flow.returned is not True or not isinstance(result, Value):
+
+    def output(value):
+        if type(value) is bool:
+            return frontend.boolean_value(definition, value, frontend.ops)
+        if type(value) is int:
+            return frontend.index_operand(definition, value, frontend.ops)
+        if not isinstance(value, Value):
+            raise frontend.error(definition, "expected a scalar return value")
+        return value
+
+    if flow.returned is not True:
         raise frontend.error(
             definition, "expected an APyFixed, APyFloat, bool or int return value"
         )
+    result = _map_tuple(flow.value, output)
+    if not list(_leaves(result)):
+        raise frontend.error(definition, "empty tuple return value")
     return Kernel(definition.name, tuple(params), tuple(frontend.ops), result)
+
+
+def _target_names(target):
+    return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+
+
+def _unpack(items, values):
+    """Align a fixed sequence with assignment targets or sequence patterns."""
+    for i, item in enumerate(items):
+        if isinstance(item, (ast.Starred, ast.MatchStar)):
+            stop = len(values) - len(items) + i + 1
+            if stop < i:
+                return None
+            return (*values[:i], tuple(values[i:stop]), *values[stop:])
+    return values if len(items) == len(values) else None
+
+
+def _same_binding(left, right):
+    """Python equality alone conflates Boolean and integer tuple members."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, tuple):
+        return len(left) == len(right) and all(
+            _same_binding(a, b) for a, b in zip(left, right)
+        )
+    return left == right
 
 
 def _has_exit(stmt):
@@ -316,8 +357,21 @@ def _has_exit(stmt):
         return any(_has_exit(s) for s in stmt.body + stmt.orelse)
     if isinstance(stmt, ast.With):
         return any(_has_exit(s) for s in stmt.body)
+    if isinstance(stmt, ast.Match):
+        return any(_has_exit(s) for case in stmt.cases for s in case.body)
     # A nested loop handles its own exits and propagates any return flag.
     return False
+
+
+@dataclass(frozen=True)
+class _Series:
+    """A bounded iterable, addressed by logical position rather than Python iteration."""
+
+    length: int | Value
+    limit: int
+    factor: int
+    item: Callable
+    specialize: bool = False
 
 
 @dataclass(frozen=True)
@@ -336,7 +390,7 @@ class _Flow:
     skip: bool | Value = False  # remainder of this block / iteration
     stop: bool | Value = False  # remaining iterations of this loop
     returned: bool | Value = False  # all enclosing loops and the function tail
-    value: Value | int | float | None = None
+    value: Value | int | float | tuple | None = None
 
     def next_iteration(self):
         return _Flow(self.stop, self.stop, self.returned, self.value)
@@ -460,6 +514,8 @@ class _Frontend(ast.NodeVisitor):
                 tail = statements[i + 1 :]
                 branch = ast.If(stmt.test, stmt.body + tail, stmt.orelse + tail)
                 return self.visit(ast.copy_location(branch, stmt))
+            if isinstance(stmt, ast.Match) and _has_exit(stmt):
+                return self.match_cases(stmt, statements[i + 1 :])
             flow = self.visit(stmt)
             if flow is not None and flow.skip is not False:
                 tail = statements[i + 1 :]
@@ -637,6 +693,17 @@ class _Frontend(ast.NodeVisitor):
         """Insert exact conversions at region exits, after branch arithmetic."""
         loc = self.location(node)
 
+        def scalars(a, b):
+            if isinstance(a, tuple) or isinstance(b, tuple):
+                if not (
+                    isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b)
+                ):
+                    raise self.error(node, "tuple shapes differ between branches")
+                for x, y in zip(a, b):
+                    yield from scalars(x, y)
+            else:
+                yield a, b
+
         def literal(ops, number, other):
             value = self.exact_literal(node, number, other.format)
             result = self.fresh(scalar_format(value))
@@ -678,7 +745,12 @@ class _Frontend(ast.NodeVisitor):
             return result
 
         left, right, results = [], [], []
+        shapes = []
+        flat = []
         for a, b in pairs:
+            shapes.append(a)
+            flat.extend(scalars(a, b))
+        for a, b in flat:
             if (
                 _index(a)
                 and isinstance(b, Value)
@@ -720,17 +792,145 @@ class _Frontend(ast.NodeVisitor):
                 loc,
             )
         )
-        return results
+        leaves = iter(results)
+        return [_map_tuple(shape, lambda _: next(leaves)) for shape in shapes]
 
     def visit_If(self, node):
-        test = self.condition(node.test)
+        return self.branch(
+            node,
+            self.condition(node.test),
+            lambda: self.block(node.body),
+            lambda: self.block(node.orelse),
+        )
+
+    def branch(self, node, test, yes, no):
         if not isinstance(test, (Comparison, Value)):
-            return self.block(node.body if test else node.orelse)
+            return yes() if test else no()
         return self.merge_paths(
             node,
             test,
-            self.capture(self.env, lambda: self.block(node.body)),
-            self.capture(self.env, lambda: self.block(node.orelse)),
+            self.capture(self.env, yes),
+            self.capture(self.env, no),
+        )
+
+    def visit_Match(self, node):
+        return self.match_cases(node, [])
+
+    def match_cases(self, node, tail):
+        subject = self.stored(node.subject)
+
+        def attempt(i, subject):
+            if i == len(node.cases):
+                return self.block(tail)
+            case = node.cases[i]
+            test, bindings = self.pattern(case.pattern, subject)
+            if case.guard is not None and not bindings:
+                # Compile the suffix only once, without evaluating a guard on a miss.
+                def guard():
+                    value = self.condition(case.guard)
+                    return bool(value) if type(value) in (int, float) else value
+
+                test = self.short_circuit(case.guard, test, guard, False)
+
+            def matched():
+                self.env.update(bindings)
+                if case.guard is None or not bindings:
+                    return self.block(case.body + tail)
+                return self.branch(
+                    case.guard,
+                    self.condition(case.guard),
+                    lambda: self.block(case.body + tail),
+                    lambda: attempt(i + 1, subject),
+                )
+
+            missed = subject
+            if (
+                case.guard is None
+                and isinstance(case.pattern, ast.MatchSingleton)
+                and type(case.pattern.value) is bool
+                and self.is_boolean(subject)
+            ):
+                # True and False together exhaust a Boolean port.
+                missed = not case.pattern.value
+            return self.branch(
+                case.pattern, test, matched, lambda: attempt(i + 1, missed)
+            )
+
+        return attempt(0, subject)
+
+    def pattern(self, pattern, subject):
+        """Return the scalar predicate and bindings of a data-only pattern."""
+        if isinstance(pattern, ast.MatchAs):
+            test, captures = (
+                self.pattern(pattern.pattern, subject)
+                if pattern.pattern
+                else (True, {})
+            )
+            if pattern.name is not None:
+                captures[pattern.name] = subject
+            return test, captures
+        if isinstance(pattern, ast.MatchSingleton):
+            if pattern.value is None or not self.is_boolean(subject):
+                return subject is pattern.value, {}
+            return self.compare(
+                pattern, "==", subject, pattern.value, pattern, pattern
+            ), {}
+        if isinstance(pattern, ast.MatchValue):
+            if isinstance(subject, (tuple, range)) or subject is None:
+                return False, {}
+            value = self.visit(pattern.value)
+            if _index(subject) and type(value) is float:
+                if not value.is_integer():
+                    return False, {}
+                value = int(value)
+            if self.is_boolean(subject) and type(value) in (int, float):
+                if value not in (0, 1):
+                    return False, {}
+                value = bool(value)
+            return self.compare(
+                pattern, "==", subject, value, pattern, pattern.value
+            ), {}
+        if isinstance(pattern, ast.MatchOr):
+            alternatives = []
+            for part in pattern.patterns:
+                test, bindings = self.pattern(part, subject)
+                if test is not False:
+                    alternatives.append((test, bindings))
+                if test is True:
+                    break
+            if not alternatives:
+                return False, {}
+            test, bindings = alternatives.pop()
+            for first, captures in reversed(alternatives):
+                if bindings.keys() != captures.keys():
+                    raise self.error(pattern, "OR patterns must bind the same names")
+                # The first matching alternative supplies the captures.
+                pairs = [(True, test), *((captures[k], v) for k, v in bindings.items())]
+                test, *values = self.merge(pattern, first, [], [], pairs)
+                bindings = dict(zip(bindings, values))
+            return test, bindings
+        if isinstance(pattern, ast.MatchSequence):
+            if not isinstance(subject, (tuple, range)):
+                return False, {}
+            parts = pattern.patterns
+            subject = _unpack(parts, subject)
+            if subject is None:
+                return False, {}
+            test, bindings = True, {}
+            for part, value in zip(parts, subject):
+                if isinstance(part, ast.MatchStar):
+                    if part.name:
+                        bindings[part.name] = value
+                    continue
+                check, captures = self.pattern(part, value)
+                if check is False:
+                    return False, {}
+                if check is not True:
+                    test = self.short_circuit(part, test, lambda: check, False)
+                bindings.update(captures)
+            return test, bindings
+        raise self.error(
+            pattern, f"unsupported match pattern: {type(pattern).__name__}"
         )
 
     def merge_paths(self, node, test, then_path, else_path):
@@ -742,6 +942,8 @@ class _Frontend(ast.NodeVisitor):
 
         def inactive(ops, value):
             # A result unused on this arm still needs a well-typed SSA yield.
+            if isinstance(value, tuple):
+                return _map_tuple(value, lambda v: inactive(ops, v))
             if not isinstance(value, Value):
                 return value
             if _index(value):
@@ -770,7 +972,7 @@ class _Frontend(ast.NodeVisitor):
             if name not in else_env:
                 continue
             right = else_env[name]
-            if type(left) is type(right) and left == right:
+            if _same_binding(left, right):
                 merged[name] = left
             else:
                 locals_to_merge.append(name)
@@ -785,8 +987,9 @@ class _Frontend(ast.NodeVisitor):
                 flag_slots[pair] = len(pairs)
                 pairs.append(pair)
         value = a.value if a.value is not None else b.value
-        merge_value = a.value != b.value and (
-            isinstance(value, Value) or (a.value is not None and b.value is not None)
+        merge_value = not _same_binding(a.value, b.value) and (
+            isinstance(value, (Value, tuple))
+            or (a.value is not None and b.value is not None)
         )
         if merge_value:
             pairs.append(
@@ -853,13 +1056,159 @@ class _Frontend(ast.NodeVisitor):
         return range(0, maximum * step, step), factor, _DynamicRange(start, stop, step)
 
     def visit_For(self, node):
-        if not isinstance(node.target, ast.Name):
-            raise self.error(node, "expected a simple range loop")
-        return self.bounded_loop(node, *self.loop_range(node.iter))
+        if isinstance(node.iter, ast.Call) and self.visit(node.iter.func) in (
+            range,
+            hls_range,
+        ):
+            if not isinstance(node.target, ast.Name):
+                raise self.error(node.target, "cannot unpack a scalar range element")
+            return self.bounded_loop(node, *self.loop_range(node.iter))
+        series = self.series(node.iter)
+        return self.bounded_loop(node, range(series.limit), series.factor, series)
+
+    def series(self, node):
+        """Compile bounded iterables to length and item-at-position expressions."""
+
+        def arithmetic(code, a, b):
+            if type(a) is int and type(b) is int:
+                return INDEX_ARITHMETIC[code](a, b)
+            return self.index_binary(node, code, a, b)
+
+        def minimum(a, b):
+            if type(a) is int and type(b) is int:
+                return min(a, b)
+            test = self.compare(node, "<", a, b, node, node)
+            return self.merge(node, test, [], [], [(a, b)])[0]
+
+        def affine(start, step, position):
+            offset = position if step == 1 else arithmetic("imul", position, step)
+            return offset if start == 0 else arithmetic("iadd", start, offset)
+
+        def fixed_range(values, factor=1):
+            return _Series(
+                len(values),
+                len(values),
+                factor,
+                lambda pos: affine(values.start, values.step, pos),
+            )
+
+        def sequence(values):
+            if type(values) is range:
+                return fixed_range(values)
+            if not isinstance(values, tuple):
+                raise self.error(node, "expected a bounded range or tuple")
+            # Heterogeneous elements cannot share a dynamic hardware type.
+            return _Series(len(values), len(values), 1, lambda pos: values[pos], True)
+
+        if not isinstance(node, ast.Call):
+            return sequence(self.visit(node))
+
+        callee = self.visit(node.func)
+        if callee is range or callee is hls_range:
+            indices, factor, bound = self.loop_range(node)
+            if bound is None:
+                return fixed_range(indices, factor)
+            # len(range(...)) = max(0, ceil(distance / abs(step))).
+            a, b = bound.start, bound.stop
+            distance = (
+                arithmetic("isub", b, a) if bound.step > 0 else arithmetic("isub", a, b)
+            )
+            stride = abs(bound.step)
+            if stride != 1:
+                distance = arithmetic(
+                    "ifloordiv", arithmetic("iadd", distance, stride - 1), stride
+                )
+            positive = self.compare(node, ">", distance, 0, node, node)
+            length = self.merge(node, positive, [], [], [(distance, 0)])[0]
+            # A join takes the union of both operand intervals. Record the
+            # tighter bound guaranteed by clamping before reversing a range.
+            capped = minimum(length, len(indices))
+            length = self.fresh(IndexFormat(0, len(indices)))
+            self.ops.append(Operation("icast", (capped,), length, self.location(node)))
+            return _Series(
+                length,
+                len(indices),
+                factor,
+                lambda pos: affine(a, bound.step, pos),
+            )
+        if callee is enumerate:
+            if (
+                not 1 <= len(node.args) <= 2
+                or len(node.args) + len(node.keywords) > 2
+                or any(kw.arg != "start" for kw in node.keywords)
+            ):
+                raise self.error(node, "expected enumerate(iterable, start=0)")
+            source = self.series(node.args[0])
+            start = (
+                self.visit(node.args[1])
+                if len(node.args) == 2
+                else (self.visit(node.keywords[0].value) if node.keywords else 0)
+            )
+            if type(start) is not int and not _index(start):
+                raise self.error(node, "enumerate start must be an integer")
+            return _Series(
+                source.length,
+                source.limit,
+                source.factor,
+                lambda pos: (affine(start, 1, pos), source.item(pos)),
+                source.specialize,
+            )
+        if callee is reversed:
+            if len(node.args) != 1 or node.keywords:
+                raise self.error(node, "expected reversed(sequence)")
+            arg = node.args[0]
+            if isinstance(arg, ast.Call) and self.visit(arg.func) not in (
+                range,
+                hls_range,
+            ):
+                raise self.error(
+                    arg, "reversed requires a range or tuple, not an iterator"
+                )
+            source = self.series(arg)
+            last = arithmetic("isub", source.length, 1)
+            return _Series(
+                source.length,
+                source.limit,
+                source.factor,
+                lambda pos: source.item(arithmetic("isub", last, pos)),
+                source.specialize,
+            )
+        if callee is zip:
+            if len(node.keywords) > 1 or any(k.arg != "strict" for k in node.keywords):
+                raise self.error(node, "expected zip(*iterables, strict=False)")
+            sources = []
+            for arg in node.args:
+                if isinstance(arg, ast.Starred):
+                    rows = self.visit(arg.value)
+                    if not isinstance(rows, tuple):
+                        raise self.error(arg, "expected a fixed tuple of sequences")
+                    sources.extend(sequence(row) for row in rows)
+                else:
+                    sources.append(self.series(arg))
+            strict = self.visit(node.keywords[0].value) if node.keywords else False
+            if type(strict) is not bool:
+                raise self.error(node, "zip strict must be a static Boolean")
+            factors = {s.factor for s in sources if s.factor != 1}
+            if len(factors) > 1:
+                raise self.error(node, "conflicting unroll factors in zip")
+            length = sources[0].length if sources else 0
+            for other in sources[1:]:
+                if strict and length != other.length:
+                    raise self.error(node, "strict zip requires provably equal lengths")
+                length = minimum(length, other.length)
+            return _Series(
+                length,
+                min((s.limit for s in sources), default=0),
+                next(iter(factors), 1),
+                lambda pos: tuple(s.item(pos) for s in sources),
+                any(s.specialize for s in sources),
+            )
+        raise self.error(node, "expected a bounded range, enumerate, zip or reversed")
 
     def bounded_loop(self, node, indices, factor, bounds):
         limit = len(indices)
-        target = node.target.id if isinstance(node, ast.For) else None
+        series = isinstance(bounds, _Series)
+        target = node.target.id if isinstance(node, ast.For) and not series else None
         dynamic = bounds is not None or target is None
         nodes = [n for stmt in node.body for n in ast.walk(stmt)]
         names = {
@@ -867,18 +1216,30 @@ class _Frontend(ast.NodeVisitor):
             for n in nodes
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
         }
+        names.update(
+            n.name
+            for n in nodes
+            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name
+        )
         # A break exposes the actual exit index, even if the body never
         # otherwise reads it.
-        indexed = target is not None and (
-            dynamic
-            or any(
-                isinstance(n, ast.Break) or (isinstance(n, ast.Name) and n.id == target)
-                for n in nodes
+        if series:
+            names.update(_target_names(node.target))
+        indexed = (
+            series
+            or target is not None
+            and (
+                dynamic
+                or any(
+                    isinstance(n, ast.Break)
+                    or (isinstance(n, ast.Name) and n.id == target)
+                    for n in nodes
+                )
             )
         )
         groups, remainder = divmod(len(indices), factor)
         flow = _Flow()
-        if groups > 1 and target not in names:
+        if groups > 1 and target not in names and not (series and bounds.specialize):
             checkpoint = self.next_id
             try:
                 repeated = self.repeat(
@@ -941,6 +1302,11 @@ class _Frontend(ast.NodeVisitor):
         test = True
         if isinstance(node, ast.While):
             test = self.condition(node.test)
+        elif isinstance(bounds, _Series):
+            if _index(bounds.length):
+                test = self.compare(
+                    node, "<", index, bounds.length, node.target, node.iter
+                )
         elif bounds is not None:
             if _index(bounds.start) or bounds.start != 0:
                 if _index(bounds.start) or _index(index):
@@ -957,7 +1323,9 @@ class _Frontend(ast.NodeVisitor):
             )
 
         def run():
-            if isinstance(node, ast.For) and index is not None:
+            if isinstance(bounds, _Series):
+                self.bind(node.target, bounds.item(index))
+            elif isinstance(node, ast.For) and index is not None:
                 self.env[node.target.id] = index
             return self.block(node.body).next_iteration()
 
@@ -983,6 +1351,11 @@ class _Frontend(ast.NodeVisitor):
             for n in nodes
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
         ]
+        stores.extend(
+            n.name
+            for n in nodes
+            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name
+        )
         nested = {
             n
             for loop in nodes
@@ -991,7 +1364,21 @@ class _Frontend(ast.NodeVisitor):
         }
         env = self.env.copy()
         formats = {}
-        if bounds is not None:
+        if isinstance(bounds, _Series):
+            # Infer increments from the whole position interval, not just
+            # the first element. The speculative values never enter the IR.
+            position = Value("position", IndexFormat(0, len(indices) - 1))
+            checkpoint = self.next_id
+            try:
+                _, env, _ = self.capture(
+                    env, lambda: self.bind(node.target, bounds.item(position))
+                )
+            finally:
+                self.next_id = checkpoint
+            targets = _target_names(node.target)
+            names = names - (targets - set(stores))
+            stores.extend(targets)
+        if isinstance(bounds, _DynamicRange):
             base = bounds.start
             start = base.format if _index(base) else IndexFormat(base, base)
             delta = indices[-1]
@@ -1057,13 +1444,23 @@ class _Frontend(ast.NodeVisitor):
                 prefix.append(
                     Operation("icast", (initial,), env[name], self.location(node))
                 )
-        if bounds is not None and node.target.id in env:
+        if isinstance(bounds, _DynamicRange) and node.target.id in env:
             # A zero-trip range retains the pre-existing binding.
             names = names | {node.target.id}
-        carried = [k for k, v in env.items() if k in names and isinstance(v, Value)]
-        initial = tuple(env[k] for k in carried)
+        carried = [
+            k
+            for k, v in env.items()
+            if k in names and any(isinstance(item, Value) for item in _leaves(v))
+        ]
+        initial = tuple(
+            item for k in carried for item in _leaves(env[k]) if isinstance(item, Value)
+        )
         arguments = tuple(self.fresh(v.format) for v in initial)
-        env.update(zip(carried, arguments))
+        args = iter(arguments)
+        for key in carried:
+            env[key] = _map_tuple(
+                env[key], lambda v: next(args) if isinstance(v, Value) else v
+            )
         start, step = indices.start, indices.step * factor
         induction = None
         if indexed:
@@ -1089,6 +1486,10 @@ class _Frontend(ast.NodeVisitor):
         if flow.skip is True:
             # A guaranteed exit in the first group needs no loop.
             return None
+
+        def signature(item):
+            return item.format if isinstance(item, Value) else (type(item), item)
+
         for name in names.intersection(env):
             before, after = env[name], end.get(name)
             if name in counters and _index(after) and after.format != before.format:
@@ -1097,10 +1498,7 @@ class _Frontend(ast.NodeVisitor):
                 end[name] = self.fresh(before.format)
                 ops.append(Operation("icast", (after,), end[name], self.location(node)))
                 continue
-            if isinstance(before, Value):
-                if not isinstance(after, Value) or after.format != before.format:
-                    return None
-            elif type(before) is not type(after) or before != after:
+            if _map_tuple(before, signature) != _map_tuple(after, signature):
                 return None
         outputs = carried.copy()
         constants = {}
@@ -1110,7 +1508,14 @@ class _Frontend(ast.NodeVisitor):
         final = {}
         # If only a return can stop the loop, every path reaching subsequent
         # statements ran the last iteration. A break makes this index dynamic.
-        if induction is not None and bounds is None and flow.stop == flow.returned:
+        if (
+            induction is not None
+            and (
+                bounds is None
+                or (isinstance(bounds, _Series) and type(bounds.length) is int)
+            )
+            and flow.stop == flow.returned
+        ):
             final[induction] = last
             for op in ops:
                 if (
@@ -1121,16 +1526,16 @@ class _Frontend(ast.NodeVisitor):
                     final[op.result] = op.evaluate(*(final[v] for v in op.operands))
         for name, value in end.items():
             if name in names and name not in env:
-                if _index(value) and value in final:
-                    constants[name] = final[value]
-                elif isinstance(value, Value):
+                value = _map_tuple(value, lambda v: final.get(v, v) if _index(v) else v)
+                if any(isinstance(v, Value) for v in _leaves(value)):
+                    end[name] = value
                     outputs.append(name)
                 else:
                     constants[name] = value
         if induction is not None and bounds is None and flow.stop != flow.returned:
             outputs.append(node.target.id)
-        yields = [end[k] for k in outputs]
-        for value in (flow.skip, flow.stop, flow.returned, flow.value):
+        yields = [v for k in outputs for v in _leaves(end[k]) if isinstance(v, Value)]
+        for value in _leaves((flow.skip, flow.stop, flow.returned, flow.value)):
             if isinstance(value, Value) and value not in yields:
                 yields.append(value)
         body = Region(tuple(ops), tuple(yields))
@@ -1151,13 +1556,18 @@ class _Frontend(ast.NodeVisitor):
             )
         )
         self.env.update(constants)
-        self.env.update(zip(outputs, results))
         bindings = dict(zip(yields, results))
+
+        def rebind(v):
+            return bindings.get(v, v) if isinstance(v, Value) else v
+
+        for key in outputs:
+            self.env[key] = _map_tuple(end[key], rebind)
         return _Flow(
             bindings.get(flow.skip, flow.skip),
             bindings.get(flow.stop, flow.stop),
             bindings.get(flow.returned, flow.returned),
-            bindings.get(flow.value, flow.value),
+            _map_tuple(flow.value, rebind),
         )
 
     def visit_Break(self, node):
@@ -1171,27 +1581,82 @@ class _Frontend(ast.NodeVisitor):
         if self.is_boolean(value):
             value = self.boolean_value(node.value, value, self.ops)
         # A numeric literal can take its format from the opposite return.
-        if not isinstance(value, Value) and type(value) not in (int, float):
+        if not isinstance(value, (Value, tuple)) and type(value) not in (int, float):
             raise self.error(
                 node, "expected an APyFixed, APyFloat, bool or int return value"
             )
         return _Flow(True, True, True, value)
 
     def visit_Assign(self, node):
-        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-            raise self.error(node, "expected one local assignment target")
-        self.assign(node.targets[0].id, node.value)
+        # Evaluate the complete RHS once, before rebinding any target.
+        if (
+            isinstance(node.value, ast.Call)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], (ast.Tuple, ast.List))
+            and self.visit(node.value.func) in (enumerate, zip, reversed)
+        ):
+            source = self.series(node.value)
+            if type(source.length) is not int:
+                raise self.error(node.value, "unpacking requires a static length")
+            targets = node.targets[0].elts
+            if (
+                not any(isinstance(t, ast.Starred) for t in targets)
+                and len(targets) != source.length
+            ):
+                raise self.error(node.value, "wrong number of values to unpack")
+            value = tuple(source.item(i) for i in range(source.length))
+        else:
+            value = self.stored(node.value)
+        for target in node.targets:
+            self.bind(target, value)
 
     def visit_AnnAssign(self, node):
         if not isinstance(node.target, ast.Name) or node.value is None:
             raise self.error(node, "expected an initialized local variable")
-        self.assign(node.target.id, node.value)
+        self.bind(node.target, self.stored(node.value))
 
-    def assign(self, name, expr):
+    def stored(self, expr):
         value = self.visit(expr)
         if isinstance(value, Comparison):
             value = self.boolean_value(expr, value, self.ops)
-        self.env[name] = value
+        return value
+
+    def bind(self, target, value):
+        if isinstance(target, ast.Name):
+            self.env[target.id] = value
+            return
+        if not isinstance(target, (ast.Tuple, ast.List)):
+            raise self.error(target, "expected a local name or unpacking target")
+        if not isinstance(value, (tuple, range)):
+            raise self.error(target, "cannot unpack a scalar")
+        items = target.elts
+        value = _unpack(items, value)
+        if value is None:
+            raise self.error(target, "wrong number of values to unpack")
+        for t, v in zip(items, value):
+            self.bind(t.value if isinstance(t, ast.Starred) else t, v)
+
+    def visit_Tuple(self, node):
+        values = []
+        for expr in node.elts:
+            if isinstance(expr, ast.Starred):
+                expanded = self.visit(expr.value)
+                if not isinstance(expanded, (tuple, range)):
+                    raise self.error(expr, "expected a static sequence to unpack")
+                values.extend(expanded)
+            else:
+                values.append(self.stored(expr))
+        return tuple(values)
+
+    visit_List = visit_Tuple
+
+    def visit_Subscript(self, node):
+        value, index = self.visit(node.value), self.visit(node.slice)
+        if not isinstance(value, (tuple, range)) or type(index) is not int:
+            raise self.error(node, "expected a tuple and a static integer index")
+        if not -len(value) <= index < len(value):
+            raise self.error(node, "tuple index out of range")
+        return value[index]
 
     def visit_AugAssign(self, node):
         if not isinstance(node.target, ast.Name) or isinstance(
@@ -1247,6 +1712,19 @@ class _Frontend(ast.NodeVisitor):
             return self.env[node.id]
         if node.id in self.constants:
             value = self.constants[node.id]
+            if type(value) is range:
+                return value
+            if type(value) is tuple:
+
+                def element(v):
+                    if type(v) in (int, float, bool):
+                        return v
+                    if isinstance(v, (APyFixed, APyFloat)):
+                        return self.constant(node, v)
+                    raise self.error(node, "unsupported constant tuple element")
+
+                self.env[node.id] = _map_tuple(value, element)
+                return self.env[node.id]
             if isinstance(value, (APyFixed, APyFloat)):
                 self.env[node.id] = self.constant(node, value)
                 return self.env[node.id]
@@ -1408,6 +1886,13 @@ class _Frontend(ast.NodeVisitor):
             node.func.attr == "cast" or node.func.attr in _FLOAT_CASTS
         )
         callee = self.visit(node.func.value if cast else node.func)
+        if callee is range or callee is hls_range:
+            indices, _, bounds = self.loop_range(node)
+            if bounds is not None:
+                raise self.error(
+                    node, "a dynamic range must be used directly in a loop"
+                )
+            return indices
         args = [self.visit(a) for a in node.args]
         kwargs = {kw.arg: self.visit(kw.value) for kw in node.keywords}
         if callee is max_iterations:

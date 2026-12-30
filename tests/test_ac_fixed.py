@@ -105,6 +105,9 @@ def test_saturation_after_scaling():
     not os.getenv("AC_FIXED_INCLUDE"), reason="set AC_FIXED_INCLUDE for HLSLibs headers"
 )
 def test_c_simulation(tmp_path):
+    def paired_result(x, y):
+        return x, (y, x < y)
+
     def bounded(x, n):
         for i in hls.range(n, max_tripcount=6, unroll=2):
             if x > i:
@@ -149,6 +152,13 @@ def test_c_simulation(tmp_path):
     calls = []
     expected = []
     x, y = F(2, 2), F(2, 1)
+    source.append(hls.compile(paired_result, inputs={"x": x, "y": y}).export_cpp())
+    calls.append(
+        "ac_fixed<4, 2> first; ac_fixed<3, 2> second; bool less;"
+        "paired_result(x, y, first, second, less);"
+        "std::cout << first.slc<4>(0).to_uint() % 16 << ' '"
+        " << second.slc<3>(0).to_uint() % 8 << ' ' << less << ' ';"
+    )
     source.append(
         hls.compile(bounded, inputs={"x": x, "n": hls.IndexFormat(-3, 4)}).export_cpp()
     )
@@ -187,6 +197,7 @@ def test_c_simulation(tmp_path):
     expected.extend([(raw >> 16) & 0xFFFFFFFF, (raw >> 80) & 1])
     for i, j in product(range(16), range(8)):
         args = x.from_bits(i), y.from_bits(j)
+        expected.extend([i, j, int(args[0] < args[1])])
         expected.append(bounded(args[0], j - 3))
         expected.append(feedback(*args).to_bits())
         expected.append(magnitude(args[0]).cast(3, 2).to_bits())

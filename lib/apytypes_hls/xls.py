@@ -293,7 +293,12 @@ def emit_ir(kernel: Kernel) -> str:
         raise CompileError("XLS does not support floating-point ports")
     emitter = _Emitter(kernel)
     emitter.block(kernel.operations)
-    result = emitter.values[kernel.output]
+    outputs = [emitter.values[v] for v in kernel.outputs]
+    result = outputs[0]
+    if len(outputs) > 1:
+        result = emitter.node(
+            sum(v.width for v in outputs), f"concat({', '.join(map(str, outputs))})"
+        )
     params = ", ".join(
         f"{emitter.values[v]}: bits[{v.format.bits}]" for v in kernel.inputs
     )

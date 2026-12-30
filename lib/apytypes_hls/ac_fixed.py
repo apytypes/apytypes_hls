@@ -3,7 +3,7 @@
 from apytypes import QuantizationMode
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import emit_block, temporary_prefix
+from ._c_common import emit_block, finish, output_ports, temporary_prefix
 from ._fixed_common import check_saturation
 from .ir import (
     BoolFormat,
@@ -61,16 +61,20 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
 
     lines = ["#include <ac_fixed.h>", ""] if uses_fixed else []
     params = [f"{_type(v.format)} {v.name}" for v in kernel.inputs]
-    result_type = _type(kernel.output.format)
+    result_type, destinations = output_ports(
+        kernel,
+        prefix,
+        params,
+        lambda v: _type(v.format),
+        reference=target == "bambu"
+        and isinstance(kernel.outputs[0].format, FixedFormat),
+    )
     if target == "catapult":
         lines.append("#pragma hls_design top")
     if target == "bambu":
         # A class return adds an unnamed ABI parameter (P0) that Bambu
         # 2024.10 cannot match to a port during interface analysis.
         lines.append('extern "C"')
-        if isinstance(kernel.output.format, FixedFormat):
-            params.append(f"{result_type}& {prefix}out")
-            result_type = "void"
     lines.append(f"{result_type} {kernel.name}({', '.join(params)}) {{")
     names = {v: v.name for v in kernel.inputs}
 
@@ -100,5 +104,4 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         lines.append(f"{decl} = {expr};")
 
     emit_block(kernel, lines, names, prefix, lambda v: _type(v.format), scalar)
-    result = f"{prefix}out =" if result_type == "void" else "return"
-    return "\n".join([*lines, f"    {result} {names[kernel.output]};", "}", ""])
+    return finish(kernel, lines, destinations, names.__getitem__)

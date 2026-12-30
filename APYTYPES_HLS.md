@@ -755,6 +755,10 @@ floating-point addition and accumulator contexts.
    loop boundaries, partially unrolled groups and loop `else` clauses.
    Distinguish runtime integer ports from static parameters. Verify capped
    dynamic ranges and bounded `while` loops at zero and maximum trips.
+   Check simultaneous tuple assignment, nested unpacking and per-element
+   format joins. Verify first-match ordering and guards in `match`/`case`,
+   and compare `enumerate`, `zip` and `reversed` with Python on empty,
+   unequal and runtime-bounded inputs.
 4. **Arrays:** Add indexing, updates, reductions, matrix multiplication and
    convolution. Verify shape, aliasing, reduction order and accumulator policy.
 5. **MLIR:** Verify emitted modules, lower numerical operations and compare
