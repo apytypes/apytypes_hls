@@ -11,7 +11,7 @@ from .ir import (
     CompileError,
     ComplexFixedFormat,
     FixedFormat,
-    FloatFormat,
+    FloatingFormat,
     IndexFormat,
     Kernel,
     Operation,
@@ -61,11 +61,11 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     uses_fixed = any(isinstance(v.word, FixedFormat) for v in kernel.inputs)
     for op in kernel.scalar_operations():
         uses_fixed |= isinstance(op.result.word, FixedFormat)
-        if isinstance(op.result.word, FloatFormat):
+        if isinstance(op.result.word, FloatingFormat):
             raise CompileError(
                 "ac_fixed cannot export floating-point operations", op.location
             )
-    if any(isinstance(v.word, FloatFormat) for v in kernel.inputs):
+    if any(isinstance(v.word, FloatingFormat) for v in kernel.inputs):
         raise CompileError("ac_fixed cannot export floating-point ports")
 
     lines = ["#include <ac_fixed.h>", ""] if uses_fixed else []

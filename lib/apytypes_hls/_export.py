@@ -3,15 +3,25 @@
 from . import ac_fixed, ac_float, portable, vitis
 from ._complex import has_complex, lower_complex
 from .float_c import emit_float
-from .ir import CompileError, FloatFormat, Kernel
+from .ir import (
+    CompileError,
+    ComplexFixedFormat,
+    ComplexFloatFormat,
+    FloatFormat,
+    Kernel,
+)
 
 
 def _float_format(kernel: Kernel) -> FloatFormat | None:
     """A Boolean or integer result alone does not identify the arithmetic backend."""
     for value in (*kernel.outputs, *kernel.inputs):
+        if isinstance(value.word, ComplexFloatFormat):
+            return value.word.component
         if isinstance(value.word, FloatFormat):
             return value.word
     for op in kernel.scalar_operations():
+        if isinstance(op.result.word, ComplexFloatFormat):
+            return op.result.word.component
         if isinstance(op.result.word, FloatFormat):
             return op.result.word
     return None
@@ -30,7 +40,12 @@ def emit_cpp(
         target = "vitis" if floating else "ac_fixed"
     if complex_layout not in ("auto", "native", "split"):
         raise ValueError("complex_layout must be auto, native or split")
-    if complex_layout == "native" and target not in ("ac_fixed", "catapult", "vitis"):
+    if complex_layout == "native" and target not in (
+        "ac_fixed",
+        "ac_float",
+        "catapult",
+        "vitis",
+    ):
         raise ValueError(f"{target} does not support native complex ports")
     if complex_layout == "split":
         kernel = kernel.lower_complex()
@@ -38,9 +53,9 @@ def emit_cpp(
         kernel = lower_complex(kernel, split=False)
         return vitis.emit_cpp(kernel, allow_flush_to_zero=allow_flush_to_zero)
     if target == "ac_float" or (target == "catapult" and floating):
-        if has_complex(kernel):
+        if has_complex(kernel, ComplexFixedFormat):
             raise CompileError("ac_float cannot export complex fixed-point operations")
-        return ac_float.emit_cpp(kernel, target)
+        return ac_float.emit_cpp(lower_complex(kernel, split=False), target)
     if target in ("ac_fixed", "catapult"):
         return ac_fixed.emit_cpp(
             lower_complex(kernel, split=False, native_arithmetic=True), target

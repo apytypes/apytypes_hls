@@ -17,13 +17,15 @@ Scalar expressions
 
 .. list-table::
    :header-rows: 1
-   :widths: 43 18 21 18
+   :widths: 36 15 17 15 17
 
    * - Expression
      - ``APyFixed``
      - ``APyCFixed``
      - ``APyFloat``
+     - ``APyCFloat``
    * - Unary ``+x``, ``-x`` and binary ``+``, ``-``, ``*``, ``/``
+     - Yes
      - Yes
      - Yes
      - Yes
@@ -31,11 +33,14 @@ Scalar expressions
      - Yes
      - Yes
      - Yes
+     - Yes
    * - ``x << n``, ``x >> n`` with a constant integer ``n``
      - Yes
      - Yes
      - No
+     - No
    * - ``==``, ``!=``
+     - Yes
      - Yes
      - Yes
      - Yes
@@ -43,24 +48,30 @@ Scalar expressions
      - Yes
      - No
      - Yes
+     - No
    * - ``x.real``, ``x.imag``, ``x.conj()``
      - No
      - Yes
      - No
+     - Yes
    * - ``x.bits``, ``x.int_bits``, ``x.frac_bits``
      - Yes
      - Per component
      - ``bits`` only
+     - Component ``bits`` only
    * - ``x.exp_bits``, ``x.man_bits``, ``x.bias``
      - No
      - No
+     - Yes
      - Yes
    * - ``cast_to_half()``, ``cast_to_bfloat16()``,
        ``cast_to_single()``, ``cast_to_double()``
      - No
      - No
      - Yes
+     - No
    * - ``abs(x)``, ``x ** 2``, ``x // y``, ``x % y``, bitwise operations
+     - No
      - No
      - No
      - No
@@ -68,12 +79,13 @@ Scalar expressions
      - No
      - No
      - No
+     - No
 
 Use ``x * x`` for a square and ``x == 0`` for a zero test. A fixed-point
-shift moves the binary point without changing the stored bits. Real fixed
-point promotes to complex fixed point with a zero imaginary part. Fixed
+shift moves the binary point without changing the stored bits. Real values
+promote to complex with a zero imaginary part in the same family. Fixed
 and floating point cannot mix in one arithmetic operation or merge at a
-branch. Neither ``APyCFloat`` nor ``APyCFloatArray`` is supported.
+branch.
 
 **Format versus data:** ``x.exp_bits`` is known at compile time, but the
 compiler cannot read a floating-point value's ``sign``, ``exp`` or ``man``
@@ -103,9 +115,12 @@ The compiler recognizes these forms with compile-time arguments:
    * - ``APyFloat``
      - ``APyFloat(...)``, ``from_float``, ``from_number``, ``from_bits``,
        ``zero``, ``inf``, ``nan``
-   * - All three corresponding array classes
+   * - ``APyCFloat``
+     - ``APyCFloat(...)``, ``from_float``, ``from_number``, ``from_complex``,
+       ``from_bits`` with a pair of component bit patterns
+   * - All four corresponding array classes
      - Direct construction, ``from_float``, ``zeros``, ``ones``.
-       Also ``APyCFixedArray.from_complex`` and ``APyFloatArray.from_bits``.
+       Also ``from_complex`` on complex arrays and ``APyFloatArray.from_bits``.
 
 For real fixed-point constants use ``APyFixed.from_float``, not
 ``APyFixed.from_number`` or ``APyFixed.from_str``. Floating-point infinity
@@ -130,8 +145,8 @@ Construct contexts directly in a ``with`` statement. Saved contexts,
 Arrays and reductions
 ---------------------
 
-These rules apply to ``APyFixedArray``, ``APyCFixedArray`` and
-``APyFloatArray``. Shapes must be static and nonempty. See
+These rules apply to ``APyFixedArray``, ``APyCFixedArray``, ``APyFloatArray``
+and ``APyCFloatArray``. Shapes must be static and nonempty. See
 :doc:`arrays` for examples of memory ports, slicing and accumulation.
 
 .. list-table::
@@ -160,7 +175,7 @@ These rules apply to ``APyFixedArray``, ``APyCFixedArray`` and
        and broadcasting
      - Elementwise comparison masks and whole-array ``x += y``
    * - Complex components and transpose
-     - Complex fixed point only: ``.real``, ``.imag``, ``.conj()``, ``.T``,
+     - Complex arrays: ``.conj()``, ``.T``,
        ``.H``, ``.transpose()``, ``.hermitian_transpose()``
      - Explicit axis permutations and real-array transpose
    * - Reduce
@@ -218,7 +233,7 @@ everything the underlying HLS tools can synthesize.
 
    * - Target
      - Fixed point and complex layout
-     - Real floating point
+     - Real and complex floating point
    * - :doc:`Vitis <vitis>`
      - ``ap_fixed``; ``std::complex`` storage or split ports.
        Supports ``hls.partition`` and ``hls.interface``.
@@ -241,6 +256,12 @@ everything the underlying HLS tools can synthesize.
      - Exact-width bits. Real component in the low bits. Arrays are
        packed, branches become selects and loops are fully expanded.
      - Not supported.
+
+**Complex floating point.** Vitis uses ``std::complex<ap_float<...>>``;
+Catapult and Algorithmic C use ``ac_complex<ac_float<...>>``. Both can
+also split the ports. Bambu and Dynamatic always split them. Each real
+operation follows the target's floating-point rules. See
+:ref:`complex-floating-point` for rounding and division details.
 
 **Fixed-point casts.** All targets support ``WRAP`` and ``SAT`` with
 ``TO_NEG``, ``TO_ZERO``, ``TIES_NEG``, ``TIES_POS``, ``TIES_ZERO``,

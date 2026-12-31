@@ -12,7 +12,10 @@ from .ir import (
     Comparison,
     CompileError,
     ComplexFixedFormat,
+    ComplexFloatFormat,
+    ComplexFormat,
     FixedFormat,
+    FloatFormat,
     For,
     If,
     Kernel,
@@ -25,11 +28,123 @@ from .ir import (
 )
 
 
-def has_complex(kernel):
-    return any(isinstance(v.word, ComplexFixedFormat) for v in kernel.inputs) or any(
-        isinstance(op.result.word, ComplexFixedFormat)
-        for op in kernel.scalar_operations()
+def has_complex(kernel, kind=ComplexFormat):
+    return any(isinstance(v.word, kind) for v in kernel.inputs) or any(
+        isinstance(op.result.word, kind) for op in kernel.scalar_operations()
     )
+
+
+def _float_arithmetic(op, operands, re, im, temp):
+    """Keep the individual rounding boundaries of APyCFloat arithmetic."""
+    loc = op.location
+    a, b = operands[0]
+    if op.opcode == "conj":
+        yield Operation("fpos", (a,), re, loc)
+        yield Operation("fneg", (b,), im, loc)
+    elif op.opcode in ("fpos", "fneg", "fcast", "fadd", "fsub"):
+        for dst, args in zip((re, im), zip(*operands)):
+            yield replace(op, result=dst, operands=args)
+    elif op.opcode == "fmul":
+        c, d = operands[1]
+        ac, bd, ad, bc = (temp(s) for s in ("ac", "bd", "ad", "bc"))
+        for x, y, dst in ((a, c, ac), (b, d, bd), (a, d, ad), (b, c, bc)):
+            yield replace(op, operands=(x, y), result=dst)
+        yield replace(op, opcode="fsub", operands=(ac, bd), result=re)
+        yield replace(op, opcode="fadd", operands=(ad, bc), result=im)
+    elif op.opcode == "fdiv":
+        yield from _float_division(op, (*operands[0], *operands[1]), re, im, temp)
+    else:
+        raise CompileError(
+            f"unsupported complex floating-point operation: {op.opcode}", loc
+        )
+
+
+def _float_division(op, args, re, im, temp):
+    """Divide by a ratio of components rather than potentially overflowing squares."""
+    loc = op.location
+    promoted = []
+    for suffix, src in zip("abcd", args):
+        if src.format != re.format:
+            dst = temp(suffix)
+            yield replace(op, opcode="fcast", operands=(src,), result=dst)
+            src = dst
+        promoted.append(src)
+    a, b, c, d = promoted
+    zero = temp("zero")
+    yield Operation("const", (), zero, loc, immediate=0)
+
+    def magnitude(x, dst):
+        neg = Value(dst.name + "_neg", dst.format)
+        return If(
+            Comparison(x, "<", zero),
+            Region((Operation("fneg", (x,), neg, loc),), (neg,)),
+            Region((), (x,)),
+            (dst,),
+            loc,
+        )
+
+    abs_c, abs_d = temp("abs_c"), temp("abs_d")
+    yield magnitude(c, abs_c)
+    yield magnitude(d, abs_d)
+    dominant = Comparison(abs_c, ">=", abs_d)
+    major, minor = temp("major"), temp("minor")
+    yield If(dominant, Region((), (c, d)), Region((), (d, c)), (major, minor), loc)
+
+    def binary(code, x, y, dst):
+        return replace(op, opcode=code, operands=(x, y), result=dst)
+
+    # Share the ratio and three products across the two orientations.
+    ratio, ar, br, mr = (temp(s) for s in ("ratio", "ar", "br", "mr"))
+    nr, ni, den = (temp(s) for s in ("nr", "ni", "den"))
+
+    def orientation(suffix, real, imag, divisor):
+        outputs = tuple(temp(s + suffix) for s in ("nr", "ni", "den"))
+        return Region(
+            (
+                binary("fadd", *real, outputs[0]),
+                binary("fsub", *imag, outputs[1]),
+                binary("fadd", *divisor, outputs[2]),
+            ),
+            outputs,
+        )
+
+    regular = Region(
+        (
+            binary("fdiv", minor, major, ratio),
+            binary("fmul", a, ratio, ar),
+            binary("fmul", b, ratio, br),
+            binary("fmul", minor, ratio, mr),
+            If(
+                dominant,
+                orientation("_c", (a, br), (b, ar), (c, mr)),
+                orientation("_d", (ar, b), (br, a), (mr, d)),
+                (nr, ni, den),
+                loc,
+            ),
+        ),
+        (nr, ni, den),
+    )
+    # APyTypes uses the signed real zero for both component divisions.
+    # For an unordered divisor, NaN / NaN yields the canonical positive
+    # NaN without embedding a non-finite constant in finite-only targets.
+    selected = tuple(temp(s) for s in ("x", "y", "z"))
+    branch = If(
+        Comparison(major, "==", zero), Region((), (a, b, c)), regular, selected, loc
+    )
+    for suffix, component in (("d", d), ("c", c)):
+        outputs = tuple(temp(s + suffix) for s in ("x", "y", "z"))
+        branch = If(
+            Comparison(component, "==", component),
+            Region((branch,), selected),
+            Region((), (component,) * 3),
+            outputs,
+            loc,
+        )
+        selected = outputs
+    yield branch
+    x, y, z = selected
+    yield binary("fdiv", x, z, re)
+    yield binary("fdiv", y, z, im)
 
 
 def _guard_negation(operations, extended):
@@ -108,6 +223,8 @@ def lower_complex(
     """
     if not has_complex(kernel):
         return kernel
+    if multiplication == "3m" and has_complex(kernel, ComplexFloatFormat):
+        raise CompileError("3m changes complex floating-point rounding; use 4m")
     ports = {v.name: v for v in kernel.inputs}
     taken = {*ports, kernel.name}
     pairs = {}
@@ -130,7 +247,7 @@ def lower_complex(
         return pairs[v]
 
     def expand(v):
-        return parts(v) if split and isinstance(v.word, ComplexFixedFormat) else (v,)
+        return parts(v) if split and isinstance(v.word, ComplexFormat) else (v,)
 
     def flatten(values):
         return tuple(part for v in values for part in expand(v))
@@ -162,21 +279,26 @@ def lower_complex(
                     yield replace(op, memory=mem, value=value)
             elif op.opcode in ("real", "imag") and split:
                 src = parts(op.operands[0])[op.opcode == "imag"]
-                yield replace(op, opcode="pos", operands=(src,))
-            elif not isinstance(op.result.word, ComplexFixedFormat):
+                code = "fpos" if isinstance(src.format, FloatFormat) else "pos"
+                yield replace(op, opcode=code, operands=(src,))
+            elif not isinstance(op.result.word, ComplexFormat):
                 yield op
             elif isinstance(op.result.format, ArrayFormat) or op.opcode == "load":
                 for i, result in enumerate(expand(op.result)):
                     operands = tuple(
                         parts(v)[i]
-                        if split and isinstance(v.word, ComplexFixedFormat)
+                        if split and isinstance(v.word, ComplexFormat)
                         else v
                         for v in op.operands
                     )
                     yield replace(op, result=result, operands=operands)
             elif not split and (
                 op.opcode == "complex"
-                or (native_arithmetic and op.opcode in ("add", "sub", "mul", "conj"))
+                or (
+                    native_arithmetic
+                    and isinstance(op.result.word, ComplexFixedFormat)
+                    and op.opcode in ("add", "sub", "mul", "conj")
+                )
             ):
                 yield op
             else:
@@ -208,7 +330,9 @@ def lower_complex(
             yield replace(op, result=im, immediate=raw >> fmt.bits)
         elif code == "complex":
             for src, dst in zip(op.operands, (re, im)):
-                yield Operation("pos", (src,), dst, loc)
+                yield Operation(
+                    "fpos" if isinstance(fmt, FloatFormat) else "pos", (src,), dst, loc
+                )
         else:
             operands = []
             for i, value in enumerate(op.operands):
@@ -223,7 +347,9 @@ def lower_complex(
                     yield Operation("imag", (value,), y, loc)
                     operands.append((x, y))
             a, b = operands[0]
-            if code in ("mul", "div"):
+            if isinstance(fmt, FloatFormat):
+                yield from _float_arithmetic(op, operands, re, im, temp)
+            elif code in ("mul", "div"):
                 c, d = operands[1]
                 # Division multiplies by the conjugate. Change the signs
                 # in the adders, rather than negating a minimum-width d.
@@ -308,7 +434,7 @@ def lower_complex(
         return FixedFormat(f.int_bits + 1, f.frac_bits)
 
     def output(v):
-        return parts(v) if split and isinstance(v.word, ComplexFixedFormat) else v
+        return parts(v) if split and isinstance(v.word, ComplexFormat) else v
 
     return replace(
         kernel,

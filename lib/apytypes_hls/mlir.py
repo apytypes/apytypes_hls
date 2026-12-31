@@ -7,6 +7,8 @@ from math import prod
 from apytypes import (
     APyCFixed,
     APyCFixedArray,
+    APyCFloat,
+    APyCFloatArray,
     APyFixed,
     APyFixedArray,
     APyFloat,
@@ -41,6 +43,7 @@ from .ir import (
     INDEX_ARITHMETIC,
     ArrayFormat,
     ComplexFixedFormat,
+    ComplexFloatFormat,
     FixedFormat,
     FloatFormat,
     IndexFormat,
@@ -109,6 +112,14 @@ class FloatType(_FormatType, Data[FloatFormat]):
 
 
 @irdl_attr_definition
+class ComplexFloatType(_FormatType, Data[ComplexFloatFormat]):
+    """Complex floating-point word with identical component layouts."""
+
+    name = "apy.cfloat"
+    format_class = ComplexFloatFormat
+
+
+@irdl_attr_definition
 class BoundedIndexType(_FormatType, Data[IndexFormat]):
     """Signed Python integer with the inclusive bounds of :class:`~apytypes_hls.IndexFormat`."""
 
@@ -132,6 +143,7 @@ class ArrayType(_FormatType, Data[ArrayFormat]):
                 {
                     FixedFormat: FixedType,
                     ComplexFixedFormat: ComplexFixedType,
+                    ComplexFloatFormat: ComplexFloatType,
                     FloatFormat: FloatType,
                 }[type(word)](word)
             )
@@ -144,7 +156,9 @@ class ArrayType(_FormatType, Data[ArrayFormat]):
                 shape.append(n)
                 parser.parse_punctuation(",")
             word = parser.parse_type()
-            if not isinstance(word, (FixedType, ComplexFixedType, FloatType)):
+            if not isinstance(
+                word, (FixedType, ComplexFixedType, FloatType, ComplexFloatType)
+            ):
                 parser.raise_error("expected a fixed or floating-point memory word")
         try:
             return ArrayFormat(word.data, tuple(shape))
@@ -175,6 +189,12 @@ def _verify_scalar(op):
             raise VerifyException(
                 "comparison operands must have the same numeric family"
             )
+    if code in ("fadd", "fsub", "fmul", "fdiv", "fcast") and any(
+        type(ty) is not type(fmt) for ty in op.operand_types
+    ):
+        raise VerifyException(
+            "floating-point operands and result must have the same numeric family"
+        )
     if code in ("const", "iconst"):
         value = attrs["value"]
         bits = 1 if fmt == builtin.i1 else fmt.data.bits
@@ -211,7 +231,7 @@ def _verify_scalar(op):
     elif code in ("fadd", "fsub", "fmul", "fdiv"):
         lhs, rhs = (v.type.data.from_bits(0) for v in op.operands)
         prototype = float_binary(code[1:], lhs, rhs, QuantizationMode.TIES_EVEN)
-        if FloatFormat.of(prototype) != fmt.data:
+        if scalar_format(prototype) != fmt.data:
             raise VerifyException("incorrect floating-point arithmetic result format")
     elif code in ("fneg", "fpos") and op.operands[0].type != fmt:
         raise VerifyException("floating-point sign operations preserve the format")
@@ -245,7 +265,8 @@ def _verify_memory(op):
 
 def _operation(code):
     """Build IRDL definitions from the same opcode families as the emitter."""
-    word = FixedType | ComplexFixedType | FloatType
+    word = FixedType | ComplexFixedType | FloatType | ComplexFloatType
+    complex_word = ComplexFixedType | ComplexFloatType
     scalar = FixedType | FloatType | BoundedIndexType
     fields = {"name": "apy." + code}
     args = ()
@@ -282,16 +303,21 @@ def _operation(code):
         elif code == "from_index":
             args, result = (BoundedIndexType,), FixedType | FloatType
         elif code in ("real", "imag"):
-            args, result = (ComplexFixedType,), FixedType
+            args, result = (complex_word,), FixedType | FloatType
         elif code == "complex":
-            args, result = (FixedType, FixedType), ComplexFixedType
+            args, result = (FixedType | FloatType,) * 2, complex_word
         elif code == "conj":
-            args, result = (ComplexFixedType,), ComplexFixedType
+            args, result = (complex_word,), complex_word
         elif code in INDEX_ARITHMETIC or code == "icast":
             result = BoundedIndexType
             args = (result,) * (1 if code == "icast" else 2)
         else:
-            result = FloatType if code.startswith("f") else FixedType | ComplexFixedType
+            floating = code.startswith("f")
+            result = (
+                FloatType | ComplexFloatType
+                if floating
+                else FixedType | ComplexFixedType
+            )
             unary = code.removeprefix("f") in ("cast", "neg", "pos", "shl", "shr")
             args = (result,) * (1 if unary else 2)
             if code in ("shl", "shr"):
@@ -300,7 +326,7 @@ def _operation(code):
                 fields["amount"] = opt_attr_def(builtin.IntegerAttr)
             if code == "cast":
                 fields["overflow"] = attr_def(builtin.StringAttr)
-            if code in ("cast", "fcast") or (result is FloatType and not unary):
+            if code in ("cast", "fcast") or (floating and not unary):
                 fields["quantization"] = attr_def(builtin.StringAttr)
     for i, constraint in enumerate(args):
         fields[f"arg{i}"] = operand_def(constraint)
@@ -313,7 +339,14 @@ OPERATIONS = {code: _operation(code) for code in (*SCALAR_OPS, *MEMORY_OPS)}
 APy = Dialect(
     "apy",
     list(OPERATIONS.values()),
-    [FixedType, ComplexFixedType, FloatType, BoundedIndexType, ArrayType],
+    [
+        FixedType,
+        ComplexFixedType,
+        FloatType,
+        ComplexFloatType,
+        BoundedIndexType,
+        ArrayType,
+    ],
 )
 
 
@@ -405,7 +438,9 @@ def _check_arguments(function, args):
             valid = type(arg) is int and ty.data.lower <= arg <= ty.data.upper
         elif isinstance(ty, ArrayType):
             valid = (
-                isinstance(arg, (APyFixedArray, APyCFixedArray, APyFloatArray))
+                isinstance(
+                    arg, (APyFixedArray, APyCFixedArray, APyFloatArray, APyCFloatArray)
+                )
                 and ArrayFormat.of(arg) == ty.data
             )
             if any(use.operation.name == "apy.store" for use in port.uses) and any(
@@ -414,7 +449,7 @@ def _check_arguments(function, args):
                 raise ValueError("writable memory cannot alias another port")
         else:
             valid = (
-                isinstance(arg, (APyFixed, APyCFixed, APyFloat))
+                isinstance(arg, (APyFixed, APyCFixed, APyFloat, APyCFloat))
                 and scalar_format(arg) == ty.data
             )
         if not valid:
@@ -429,9 +464,8 @@ def interpret(module: builtin.ModuleOp, *args) -> tuple:
     module : xdsl.dialects.builtin.ModuleOp
         Module returned by :meth:`~apytypes_hls.Kernel.to_mlir` or :func:`parse_module`.
     *args : scalar or array
-        Port values in signature order, including :class:`~apytypes.APyFixed`,
-        :class:`~apytypes.APyFloat`, :class:`~apytypes.APyFixedArray`,
-        :class:`~apytypes.APyFloatArray`, integers and Booleans. Writable arrays
+        Port values in signature order: real or complex APyTypes scalars
+        and arrays, integers and Booleans. Writable arrays
         are changed in place. Callers must respect promised loop limits.
 
     Returns

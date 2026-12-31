@@ -4,11 +4,14 @@ Python API
 .. currentmodule:: apytypes_hls
 
 Import the public API with ``import apytypes_hls as hls``. Pass
-:class:`~apytypes.APyFixed`, :class:`~apytypes.APyCFixed`, :class:`~apytypes.APyFloat` or Boolean samples to
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyCFixed`, :class:`~apytypes.APyFloat`,
+:class:`~apytypes.APyCFloat` or Boolean samples to
 :func:`compile`, or describe the same bit layouts with :class:`FixedFormat`,
-:class:`ComplexFixedFormat`, :class:`FloatFormat` or :class:`BoolFormat`. For integer ports, use
+:class:`ComplexFixedFormat`, :class:`FloatFormat`, :class:`ComplexFloatFormat`
+or :class:`BoolFormat`. For integer ports, use
 :class:`IndexFormat` or the type ``int``. For :doc:`array ports <arrays>`, pass
-:class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFixedArray`, :class:`~apytypes.APyFloatArray` or
+:class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFixedArray`,
+:class:`~apytypes.APyFloatArray`, :class:`~apytypes.APyCFloatArray` or
 :class:`ArrayFormat`. The resulting :class:`Kernel` records scalar operations,
 memory accesses and structured control flow.
 
@@ -42,6 +45,9 @@ Input formats
 .. autoclass:: FloatFormat
    :members:
 
+.. autoclass:: ComplexFloatFormat
+   :members:
+
 .. autoclass:: ArrayFormat
    :members:
 
@@ -65,6 +71,8 @@ See :doc:`mlir` for the dialect, calling convention and worked example.
 .. autoclass:: apytypes_hls.mlir.ComplexFixedType
 
 .. autoclass:: apytypes_hls.mlir.FloatType
+
+.. autoclass:: apytypes_hls.mlir.ComplexFloatType
 
 .. autoclass:: apytypes_hls.mlir.BoundedIndexType
 

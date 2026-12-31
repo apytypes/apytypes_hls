@@ -2,9 +2,11 @@
 
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
+from ._complex import has_complex
 from .ir import (
     BoolFormat,
     CompileError,
+    ComplexFloatFormat,
     FloatFormat,
     Format,
     IndexFormat,
@@ -14,6 +16,8 @@ from .ir import (
 
 
 def _type(fmt: Format, op: Operation | None = None) -> str:
+    if isinstance(fmt, ComplexFloatFormat):
+        return f"ac_complex<{_type(fmt.component)}>"
     if isinstance(fmt, IndexFormat):
         return "long long"
     if isinstance(fmt, BoolFormat):
@@ -60,7 +64,11 @@ def _constant(op: Operation, name: str, decl: str) -> list[str]:
 
 def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit ac_float operations with one destination rounding per IR result."""
-    prefix = temporary_prefix(kernel, reserved=RESERVED | {"ac_float"})
+    complex_words = has_complex(kernel)
+    prefix = temporary_prefix(
+        kernel,
+        reserved=RESERVED | {"ac_float"} | ({"ac_complex"} if complex_words else set()),
+    )
     types = {
         op.result: _type(op.result.word, op)
         for op in kernel.scalar_operations()
@@ -70,6 +78,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
     params = input_ports(kernel, types.__getitem__)
     lines = [
         "#include <ac_float.h>",
+        *(["#include <ac_complex.h>"] if complex_words else []),
         "// Numeric ac_float ports, not packed APyFloat bits. Use finite normal",
         "// arithmetic or zero and nonzero divisors. Overflow saturates; zero is unsigned.",
         "",
@@ -96,7 +105,12 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
             lines.append(f"    {decl};")
             lines.append(f"    {name}.{op.opcode[1:]}({args[0]}, {args[1]});")
             return
-        if op.opcode == "from_index":
+        if op.opcode == "complex":
+            expr = f"{types[op.result]}({args[0]}, {args[1]})"
+        elif op.opcode in ("real", "imag"):
+            method = "r" if op.opcode == "real" else "i"
+            expr = f"{args[0]}.{method}()"
+        elif op.opcode == "from_index":
             expr = f"{types[op.result]}({args[0]})"
         elif op.opcode == "fmul":
             expr = f"{args[0]} * {args[1]}"

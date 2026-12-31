@@ -60,6 +60,11 @@ Representation
   ``amount`` attribute specifies how many bits to shift the raw numerator
   before truncating toward zero. Without it, real division shifts by the
   full divisor width.
+* ``!apy.cfloat<E, M, B>`` holds two floating-point components. It uses
+  the same packing and projection operations as ``!apy.cfixed``. Floating
+  arithmetic and casts keep their rounding modes. Lowering complex division
+  before MLIR export produces scalar arithmetic and ``scf.if`` regions for
+  the two divisor orientations.
 * ``!apy.index<L, U>`` is a signed integer with inclusive bounds. Logical
   values use ``i1``. An ``apy.induction`` operation maps a zero-based loop
   counter to the original start and stride, including descending ranges.

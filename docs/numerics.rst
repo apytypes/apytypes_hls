@@ -5,7 +5,8 @@ What the compiler accepts
 -------------------------
 
 Write a function with named scalar or :doc:`array <arrays>` inputs. Return an
-:class:`~apytypes.APyFixed`, :class:`~apytypes.APyCFixed`, :class:`~apytypes.APyFloat`, Boolean, integer,
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyCFixed`,
+:class:`~apytypes.APyFloat`, :class:`~apytypes.APyCFloat`, Boolean, integer,
 array, or a nonempty tuple of such results. A kernel that writes an array
 port can also omit the return statement.
 Local assignments, unary signs, ``+``, ``-``,
@@ -55,7 +56,6 @@ the original width but can retain an extra internal bit for the minimum
 value. Lowering preserves that bit in arithmetic expressions. Ports, array
 stores and control-flow boundaries carry only the declared width. Widen
 before negating if the positive magnitude must survive those boundaries.
-Complex floating point is not supported.
 
 For ``(a + bj) / (c + dj)``, the exporters compute ``ac + bd`` and
 ``bc - ad`` at full precision and divide both by the same ``c² + d²``.
@@ -97,6 +97,51 @@ separately to replay it. Its default four-product implementation and the
 optional ``multiplication="3m"`` implementation preserve the same result
 format. The three-product version uses wider intermediates, which can
 exceed a target's word limit even when the four-product version fits.
+
+.. _complex-floating-point:
+
+Complex floating point
+----------------------
+
+Use :class:`~apytypes_hls.ComplexFloatFormat` for an :class:`~apytypes.APyCFloat`
+word. Both components share the exponent width, stored mantissa width and
+bias. For example, each word in this vector stores two binary16 values:
+
+.. doctest::
+
+   >>> import apytypes_hls as hls
+   >>> fmt = hls.ComplexFloatFormat(5, 10)
+   >>> vector = hls.ArrayFormat(fmt, 32)
+   >>> x = fmt.from_float(1 + 2j)
+   >>> x.bits, fmt.bits, fmt.bias
+   (16, 32, 15)
+   >>> fmt.from_bits(x.to_bits()).is_identical(x)
+   True
+
+``from_bits`` accepts a pair of component encodings in real, imaginary
+order or a packed integer with the real part in the low bits.
+Use ``x.real``, ``x.imag``, ``x.conj()``, signs, arithmetic, ``.cast()``,
+``==`` and ``!=`` on complex scalars. Real floating-point operands promote
+with a zero imaginary component. For an :class:`~apytypes.APyCFloatArray`,
+use ``x[i].real`` or ``x[i].imag`` to read a component. As with complex
+fixed point, ``x.H`` conjugates and transposes, while ``x @ y`` does not
+conjugate either operand.
+
+The compiler records the floating-point rounding mode for each operation.
+For ``(a + bj) * (c + dj)``, it rounds ``ac``, ``bd``, ``ad`` and ``bc``
+separately before rounding the subtraction and addition. The fixed-point
+``multiplication="3m"`` option would change these rounding steps and is
+therefore unavailable. For division, the compiler divides the smaller
+divisor component in magnitude by the larger and uses that ratio to
+scale both quotients. This avoids squaring the divisor components.
+A zero divisor follows APyTypes floating-point behavior in replay, not
+the fixed-point zero fallback.
+
+Catapult and Vitis can keep native complex ports or split them with
+``complex_layout="split"``. Arithmetic uses real floating-point operations
+in either layout. Bambu and Dynamatic always split the ports. XLS does
+not support floating point. Check :ref:`support-backends` for each
+target's restrictions on formats, rounding and exceptional values.
 
 Calling Python helpers
 ----------------------

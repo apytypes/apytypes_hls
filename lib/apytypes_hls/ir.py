@@ -13,6 +13,8 @@ from typing import TextIO
 from apytypes import (
     APyCFixed,
     APyCFixedArray,
+    APyCFloat,
+    APyCFloatArray,
     APyFixed,
     APyFixedArray,
     APyFloat,
@@ -186,7 +188,7 @@ class ComplexFixedFormat:
 def raw_bits(value):
     """IR constants use a single unsigned integer even for complex words."""
     raw = value.to_bits()
-    if isinstance(value, APyCFixed):
+    if isinstance(value, (APyCFixed, APyCFloat)):
         return raw[0] | (raw[1] << value.bits)
     return raw
 
@@ -278,6 +280,55 @@ class FloatFormat:
 
 
 @dataclass(frozen=True)
+class ComplexFloatFormat:
+    """Complex floating point with one shared exponent layout and bias.
+
+    Each component has its own sign, exponent and mantissa. Packed words
+    store the real component in the low bits and the imaginary in the high.
+    """
+
+    exp_bits: int
+    man_bits: int
+    bias: int | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "bias", self.component.bias)
+
+    @classmethod
+    def of(cls, value: APyCFloat) -> ComplexFloatFormat:
+        """Read the layout without inspecting sample bits."""
+        return cls(value.exp_bits, value.man_bits, value.bias)
+
+    @property
+    def component(self) -> FloatFormat:
+        """Format of either real-valued component."""
+        return FloatFormat(self.exp_bits, self.man_bits, self.bias)
+
+    @property
+    def bits(self) -> int:
+        """Total storage width including both components."""
+        return 2 * self.component.bits
+
+    def from_bits(self, raw: int | tuple[int, int]) -> APyCFloat:
+        """Decode a packed word or a (real, imaginary) bit-pattern pair."""
+        if isinstance(raw, int):
+            width = self.component.bits
+            raw = (raw & ((1 << width) - 1), raw >> width)
+        return APyCFloat.from_bits(raw, self.exp_bits, self.man_bits, self.bias)
+
+    def from_float(self, number: int | float | complex) -> APyCFloat:
+        """Round a real or complex number to this layout."""
+        return APyCFloat.from_complex(number, self.exp_bits, self.man_bits, self.bias)
+
+    def __str__(self) -> str:
+        return f"cfloat<{self.exp_bits},{self.man_bits},{self.bias}>"
+
+
+ComplexFormat = ComplexFixedFormat | ComplexFloatFormat
+FloatingFormat = FloatFormat | ComplexFloatFormat
+
+
+@dataclass(frozen=True)
 class BoolFormat:
     """A one-bit logical value, distinct from signed one-bit fixed point."""
 
@@ -313,7 +364,7 @@ class IndexFormat:
         return f"index<{self.lower},{self.upper}>"
 
 
-Array = APyFixedArray | APyCFixedArray | APyFloatArray
+Array = APyFixedArray | APyCFixedArray | APyFloatArray | APyCFloatArray
 
 
 @dataclass(frozen=True)
@@ -322,17 +373,19 @@ class ArrayFormat:
 
     Parameters
     ----------
-    element : FixedFormat, ComplexFixedFormat or FloatFormat
+    element : FixedFormat, ComplexFixedFormat, FloatFormat or ComplexFloatFormat
         Format of one word.
     shape : int or tuple of int
         Positive extents in Python indexing order. An integer denotes a vector.
     """
 
-    element: FixedFormat | ComplexFixedFormat | FloatFormat
+    element: FixedFormat | ComplexFixedFormat | FloatingFormat
     shape: tuple[int, ...] | int
 
     def __post_init__(self):
-        if not isinstance(self.element, (FixedFormat, ComplexFixedFormat, FloatFormat)):
+        if not isinstance(
+            self.element, (FixedFormat, ComplexFixedFormat, FloatingFormat)
+        ):
             raise TypeError("expected a fixed or floating-point element format")
         if type(self.shape) is int:
             object.__setattr__(self, "shape", (self.shape,))
@@ -352,6 +405,8 @@ class ArrayFormat:
             element = ComplexFixedFormat(value.int_bits, value.frac_bits)
         elif isinstance(value, APyFloatArray):
             element = FloatFormat(value.exp_bits, value.man_bits, value.bias)
+        elif isinstance(value, APyCFloatArray):
+            element = ComplexFloatFormat(value.exp_bits, value.man_bits, value.bias)
         else:
             raise TypeError("expected an APyTypes array")
         return cls(element, value.shape)
@@ -368,16 +423,18 @@ class ArrayFormat:
             return APyFixedArray.zeros(self.shape, f.int_bits, f.frac_bits)
         if isinstance(f, ComplexFixedFormat):
             return APyCFixedArray.zeros(self.shape, f.int_bits, f.frac_bits)
-        return APyFloatArray.zeros(self.shape, f.exp_bits, f.man_bits, f.bias)
+        cls = APyCFloatArray if isinstance(f, ComplexFloatFormat) else APyFloatArray
+        return cls.zeros(self.shape, f.exp_bits, f.man_bits, f.bias)
 
     def __str__(self):
         return str(self.element) + "".join(f"[{n}]" for n in self.shape)
 
 
-Scalar = APyFixed | APyCFixed | APyFloat | bool | int
+Scalar = APyFixed | APyCFixed | APyFloat | APyCFloat | bool | int
 Format = (
     FixedFormat
     | ComplexFixedFormat
+    | ComplexFloatFormat
     | FloatFormat
     | BoolFormat
     | IndexFormat
@@ -392,6 +449,8 @@ def scalar_format(value: Scalar) -> Format:
         return IndexFormat(value, value)
     if isinstance(value, APyFloat):
         return FloatFormat.of(value)
+    if isinstance(value, APyCFloat):
+        return ComplexFloatFormat.of(value)
     if isinstance(value, APyCFixed):
         return ComplexFixedFormat.of(value)
     return FixedFormat.of(value)
@@ -408,7 +467,7 @@ class Value:
         Unique identifier within the kernel.
     format : scalar or array format
         A :class:`~apytypes_hls.FixedFormat`, :class:`~apytypes_hls.ComplexFixedFormat`,
-        :class:`~apytypes_hls.FloatFormat`,
+        :class:`~apytypes_hls.FloatFormat`, :class:`~apytypes_hls.ComplexFloatFormat`,
         :class:`~apytypes_hls.BoolFormat`, :class:`~apytypes_hls.IndexFormat`
         or :class:`~apytypes_hls.ArrayFormat`.
     """
@@ -427,13 +486,18 @@ class Value:
         return f"%{self.name}"
 
 
+def _complex_word(re, im):
+    raw = re.to_bits(), im.to_bits()
+    if isinstance(re, APyFloat):
+        return APyCFloat.from_bits(raw, re.exp_bits, re.man_bits, re.bias)
+    return APyCFixed(raw, re.int_bits, re.frac_bits)
+
+
 COMPLEX_OPS = {
     "real": operator.attrgetter("real"),
     "imag": operator.attrgetter("imag"),
     "conj": operator.methodcaller("conj"),
-    "complex": lambda re, im: APyCFixed(
-        (re.to_bits(), im.to_bits()), re.int_bits, re.frac_bits
-    ),
+    "complex": _complex_word,
 }
 
 
@@ -476,8 +540,11 @@ INDEX_ARITHMETIC = {
 
 
 def float_binary(
-    opcode: str, left: APyFloat, right: APyFloat, mode: QuantizationMode
-) -> APyFloat:
+    opcode: str,
+    left: APyFloat | APyCFloat,
+    right: APyFloat | APyCFloat,
+    mode: QuantizationMode,
+) -> APyFloat | APyCFloat:
     """Perform exactly one rounded operation, restoring the caller's context."""
     with APyFloatQuantizationContext(mode):
         return ARITHMETIC[opcode](left, right)
@@ -572,7 +639,7 @@ class Operation:
             return COMPARISONS[self.opcode](*args)
         if self.opcode == "const":
             return fmt.from_bits(self.immediate)
-        if isinstance(fmt, FloatFormat):
+        if isinstance(fmt, FloatingFormat):
             if self.opcode == "fcast":
                 return args[0].cast(
                     fmt.exp_bits, fmt.man_bits, fmt.bias, self.quantization
@@ -933,8 +1000,8 @@ class Kernel:
         ----------
         **inputs : scalar or array
             Runtime values keyed by port name. Stores update the supplied
-            :class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFixedArray`
-            or :class:`~apytypes.APyFloatArray`
+            :class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFixedArray`,
+            :class:`~apytypes.APyFloatArray` or :class:`~apytypes.APyCFloatArray`
             in place. Writable ports must not alias other ports.
 
         Returns
@@ -954,10 +1021,7 @@ class Kernel:
         for v in self.inputs:
             x = inputs[v.name]
             if isinstance(v.format, ArrayFormat):
-                if (
-                    not isinstance(x, (APyFixedArray, APyCFixedArray, APyFloatArray))
-                    or ArrayFormat.of(x) != v.format
-                ):
+                if not isinstance(x, Array) or ArrayFormat.of(x) != v.format:
                     raise ValueError(f"{v.name} must have format {v.format}")
                 if v in written and any(
                     other != v.name and y is x for other, y in inputs.items()
@@ -969,7 +1033,7 @@ class Kernel:
                 if type(x) is not int or not v.format.lower <= x <= v.format.upper:
                     raise ValueError(f"{v.name} must be an integer in {v.format}")
             elif (
-                not isinstance(x, (APyFixed, APyCFixed, APyFloat, bool))
+                not isinstance(x, (APyFixed, APyCFixed, APyFloat, APyCFloat, bool))
                 or scalar_format(x) != v.format
             ):
                 raise ValueError(f"{v.name} must have format {v.format}")
@@ -987,7 +1051,8 @@ class Kernel:
         multiplication : {"4m", "3m"}
             Use four real products or trade one product for wider inputs
             and three pre-additions. Also applies to division numerators.
-            Both retain full fixed-point precision.
+            Both retain full fixed-point precision. Complex floating point
+            requires ``"4m"`` to preserve intermediate rounding.
 
         Returns
         -------

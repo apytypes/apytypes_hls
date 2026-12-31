@@ -82,7 +82,7 @@ The exporter uses standard functions and structured loops with custom
 
 ## Arrays and memory ports
 
-Pass an `APyFixedArray` or `APyFloatArray` sample, or specify the word
+Pass a real or complex APyTypes array sample, or specify the word
 format and shape without allocating a sample:
 
 ```python
@@ -145,7 +145,33 @@ multiplications by default. `k.lower_complex(multiplication="3m")` uses
 three wider multiplications instead. See the [complex fixed-point
 guide](docs/numerics.rst#complex-fixed-point) for supported operations and layout.
 
-## Floating-point scalars
+## Complex floating point
+
+Pass `APyCFloat` or `APyCFloatArray` samples, or specify the format of
+each component with `hls.ComplexFloatFormat(exp_bits, man_bits, bias=None)`.
+
+```python
+import apytypes_hls as hls
+
+
+def rotate(x, phase):
+    return x * phase.conj()
+
+
+half = hls.ComplexFloatFormat(5, 10)
+k = hls.compile(rotate, inputs={"x": half, "phase": half})
+x, phase = half.from_float(1 + 2j), half.from_float(1j)
+assert k.evaluate(x=x, phase=phase).is_identical(rotate(x, phase))
+print(k.export_cpp("catapult"))  # ac_complex<ac_float<...>>
+print(k.export_cpp("vitis", allow_flush_to_zero=True, complex_layout="split"))
+```
+
+Multiplication rounds each of four products before combining them.
+Division uses the ratio of the divisor components rather than a sum of
+squares. See the [complex floating-point guide](docs/numerics.rst#complex-floating-point)
+for rounding, port layouts and backend limitations.
+
+## Real floating-point scalars
 
 Pass `APyFloat` samples or `hls.FloatFormat(exp_bits, man_bits, bias=None)`.
 The IR shows `float<E,M,B>`: exponent width, stored mantissa width and bias.

@@ -16,6 +16,8 @@ import apytypes
 from apytypes import (
     APyCFixed,
     APyCFixedArray,
+    APyCFloat,
+    APyCFloatArray,
     APyFixed,
     APyFixedAccumulatorContext,
     APyFixedArray,
@@ -50,8 +52,11 @@ from .ir import (
     Comparison,
     CompileError,
     ComplexFixedFormat,
+    ComplexFloatFormat,
+    ComplexFormat,
     FixedFormat,
     FloatFormat,
+    FloatingFormat,
     For,
     Format,
     If,
@@ -192,6 +197,11 @@ _FLOAT_CASTS = {
     "cast_to_double": (11, 52),
 }
 _CONSTRUCTORS = (
+    APyCFloat,
+    APyCFloat.from_float,
+    APyCFloat.from_number,
+    APyCFloat.from_complex,
+    APyCFloat.from_bits,
     APyCFixed,
     APyCFixed.from_float,
     APyCFixed.from_number,
@@ -297,6 +307,8 @@ def compile(
         str,
         APyCFixed
         | APyCFixedArray
+        | APyCFloat
+        | APyCFloatArray
         | APyFixed
         | APyFloat
         | APyFixedArray
@@ -318,7 +330,8 @@ def compile(
         Function with readable Python source.
     inputs : mapping
         Map parameters to :class:`~apytypes.APyFixed`, :class:`~apytypes.APyCFixed`,
-        :class:`~apytypes.APyFloat`, :class:`~apytypes.APyFixedArray`,
+        :class:`~apytypes.APyFloat`, :class:`~apytypes.APyCFloat`,
+        :class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFloatArray`,
         :class:`~apytypes.APyCFixedArray`, :class:`~apytypes.APyFloatArray` or
         Boolean samples, or to formats such as :class:`~apytypes_hls.ArrayFormat`.
         Only formats and shapes are read. Use :class:`~apytypes_hls.IndexFormat`
@@ -377,7 +390,7 @@ def compile(
             fmt = IndexFormat(-(1 << 31), (1 << 31) - 1)
         elif isinstance(sample, ARRAY_TYPES):
             fmt = ArrayFormat.of(sample)
-        elif isinstance(sample, (APyFixed, APyCFixed, APyFloat, bool)):
+        elif isinstance(sample, (APyFixed, APyCFixed, APyFloat, APyCFloat, bool)):
             fmt = scalar_format(sample)
         else:
             fmt = sample
@@ -386,6 +399,7 @@ def compile(
             (
                 FixedFormat,
                 ComplexFixedFormat,
+                ComplexFloatFormat,
                 FloatFormat,
                 BoolFormat,
                 IndexFormat,
@@ -393,7 +407,7 @@ def compile(
             ),
         ):
             raise CompileError(
-                f"{name} must be an APyFixed, APyFloat, APyCFixed, APyTypes array, bool, int type, FixedFormat, ComplexFixedFormat, FloatFormat, ArrayFormat, BoolFormat or IndexFormat"
+                f"{name} must be an APyFixed, APyFloat, APyCFixed, APyCFloat, APyTypes array, bool, int type, FixedFormat, ComplexFixedFormat, FloatFormat, ComplexFloatFormat, ArrayFormat, BoolFormat or IndexFormat"
             )
         params.append(Value(name, fmt))
     if quantization is None or overflow is None:
@@ -614,7 +628,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
 
     def from_index(self, node, index, fmt, *, exact=False):
         """Arithmetic converts like a Python integer; comparisons must not wrap."""
-        if isinstance(fmt, ComplexFixedFormat):
+        if isinstance(fmt, ComplexFormat):
             return self.promote_complex(
                 node, self.from_index(node, index, fmt.component, exact=exact)
             )
@@ -691,12 +705,16 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
     def exact_literal(self, node, number, fmt):
         # Neither comparison thresholds nor branch results should round or
         # wrap just to match the other operand's format.
-        if isinstance(fmt, ComplexFixedFormat):
+        if isinstance(fmt, ComplexFormat):
             re, im = (
                 self.exact_literal(node, part, fmt.component)
                 for part in (number.real, number.imag)
             )
             common = self.join_format(node, scalar_format(re), scalar_format(im))
+            if isinstance(fmt, ComplexFloatFormat):
+                return APyCFloat.from_complex(
+                    number, common.exp_bits, common.man_bits, common.bias
+                )
             return APyCFixed.from_float(number, common.int_bits, common.frac_bits)
         value = fmt.from_float(number)
         if value != number:
@@ -764,16 +782,26 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             right = self.boolean_value(rhs, right, self.ops)
             return Comparison(left, symbol, right)
         if any(
-            isinstance(v, Value) and isinstance(v.format, ComplexFixedFormat)
+            isinstance(v, Value) and isinstance(v.format, ComplexFormat)
             for v in (left, right)
         ):
             if symbol not in ("==", "!="):
                 raise self.error(node, "complex values are not ordered")
+            if symbol == "!=" and any(
+                isinstance(v, Value) and isinstance(v.format, ComplexFloatFormat)
+                for v in (left, right)
+            ):
+                # APyCFloat negates equality even for NaNs, whereas APyFloat
+                # uses ordered !=, so testing either component with != loses.
+                equal = self.compare(node, "==", left, right, lhs, rhs)
+                return self.emit(
+                    node, "not", (self.boolean_value(node, equal, self.ops),), False
+                )
 
             def compare_part(part):
                 def project(v):
                     if isinstance(v, Value):
-                        if isinstance(v.format, ComplexFixedFormat):
+                        if isinstance(v.format, ComplexFormat):
                             return self.complex_part(node, v, part)
                         return v if part == "real" else 0
                     if type(v) not in (int, float, complex):
@@ -857,13 +885,13 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             return IndexFormat(min(a.lower, b.lower), max(a.upper, b.upper))
         if isinstance(a, (FixedFormat, ComplexFixedFormat)) and type(a) is type(b):
             return type(a)(max(a.int_bits, b.int_bits), max(a.frac_bits, b.frac_bits))
-        if isinstance(a, FloatFormat) and isinstance(b, FloatFormat):
+        if isinstance(a, FloatingFormat) and type(a) is type(b):
             # Normal exponents span [1-bias, 2**E-2-bias]. Cover both
             # intervals; the wider mantissa also covers both subnormal grids.
             bias = max(a.bias, b.bias)
             highest = max((1 << f.exp_bits) - 2 - f.bias for f in (a, b))
             exp_bits = (highest + bias + 1).bit_length()
-            return FloatFormat(exp_bits, max(a.man_bits, b.man_bits), bias)
+            return type(a)(exp_bits, max(a.man_bits, b.man_bits), bias)
         raise self.error(node, "cannot merge APyFixed and APyFloat branches")
 
     def feedback_cast(self, node, ops, value, fmt):
@@ -947,13 +975,17 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             if (
                 _index(a)
                 and isinstance(b, Value)
-                and isinstance(b.format, (FixedFormat, ComplexFixedFormat, FloatFormat))
+                and isinstance(
+                    b.format, (FixedFormat, ComplexFixedFormat, FloatingFormat)
+                )
             ):
                 a = numeric_index(yes, a, b)
             elif (
                 _index(b)
                 and isinstance(a, Value)
-                and isinstance(a.format, (FixedFormat, ComplexFixedFormat, FloatFormat))
+                and isinstance(
+                    a.format, (FixedFormat, ComplexFixedFormat, FloatingFormat)
+                )
             ):
                 b = numeric_index(no, b, a)
             elif _index(a) or _index(b) or (type(a) is int and type(b) is int):
@@ -2169,13 +2201,13 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                 def element(v):
                     if type(v) in (int, float, complex, bool):
                         return v
-                    if isinstance(v, (APyFixed, APyCFixed, APyFloat)):
+                    if isinstance(v, (APyFixed, APyCFixed, APyFloat, APyCFloat)):
                         return self.constant(node, v)
                     raise self.error(node, "unsupported constant tuple element")
 
                 self.env[node.id] = _map_tuple(value, element)
                 return self.env[node.id]
-            if isinstance(value, (APyFixed, APyCFixed, APyFloat)):
+            if isinstance(value, (APyFixed, APyCFixed, APyFloat, APyCFloat)):
                 self.env[node.id] = self.constant(node, value)
                 return self.env[node.id]
             if (
@@ -2203,11 +2235,10 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
 
     def promote_complex(self, node, value):
         fmt = value.format
-        if not isinstance(fmt, FixedFormat):
-            raise self.error(node, "complex arithmetic requires fixed-point operands")
-        zero = self.constant(node, fmt.from_bits(0))
+        proto = fmt.from_bits(0)
+        zero = self.constant(node, proto)
         return self.emit(
-            node, "complex", (value, zero), APyCFixed(0, fmt.int_bits, fmt.frac_bits)
+            node, "complex", (value, zero), COMPLEX_OPS["complex"](proto, proto)
         )
 
     def complex_part(self, node, value, code):
@@ -2232,7 +2263,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                     return base.format.shape
                 if node.attr == "ndim":
                     return len(base.format.shape)
-            if isinstance(base.word, ComplexFixedFormat):
+            if isinstance(base.word, ComplexFormat):
                 if is_array(base) and node.attr in ("H", "T"):
                     return self.complex_transpose(node, base, node.attr == "H")
                 if node.attr in ("real", "imag"):
@@ -2241,7 +2272,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                     return base.word.component.bits
             fields = (
                 ("exp_bits", "man_bits", "bias")
-                if isinstance(base.word, FloatFormat)
+                if isinstance(base.word, FloatingFormat)
                 else ("int_bits", "frac_bits")
             )
             if node.attr == "bits" or node.attr in fields:
@@ -2255,6 +2286,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             "ConvolutionMode",
             "APyCFixed",
             "APyCFixedArray",
+            "APyCFloat",
+            "APyCFloatArray",
             "APyFixedArray",
             "APyFloatArray",
             "APyFixedAccumulatorContext",
@@ -2277,7 +2310,9 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             method = getattr(base, node.attr, None)
             if method is not None:
                 return method
-        if base is APyCFixed and node.attr in (
+        if base is APyCFloat and node.attr == "from_bits":
+            return APyCFloat.from_bits
+        if base in (APyCFixed, APyCFloat) and node.attr in (
             "from_float",
             "from_number",
             "from_complex",
@@ -2324,7 +2359,9 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                         node, "sub", (self.constant(node, zero), item), zero - zero
                     )
                 proto = ARITHMETIC[opcode](item.format.from_bits(0))
-                code = "f" + opcode if isinstance(item.format, FloatFormat) else opcode
+                code = (
+                    "f" + opcode if isinstance(item.format, FloatingFormat) else opcode
+                )
                 return self.emit(node, code, (item,), proto)
 
             return self.array_map(node, value.format.shape, unary)
@@ -2336,7 +2373,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             raise self.error(node, "Boolean arithmetic is not supported")
         if isinstance(value, Value):
             proto = ARITHMETIC[opcode](value.format.from_bits(0))
-            if isinstance(value.format, FloatFormat):
+            if isinstance(value.format, FloatingFormat):
                 opcode = "f" + opcode
             return self.emit(node, opcode, (value,), proto)
         if type(value) in (float, int, complex):
@@ -2377,7 +2414,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
         if opcode in ("shl", "shr"):
             if not isinstance(left, Value) or type(right) is not int:
                 raise self.error(node, "shift distance must be a static integer")
-            if isinstance(left.format, FloatFormat):
+            if isinstance(left.format, FloatingFormat):
                 raise self.error(node, "shifts require a fixed-point operand")
             proto = ARITHMETIC[opcode](left.format.from_bits(0), right)
             return self.emit(node, opcode, (left,), proto, immediate=right)
@@ -2396,19 +2433,19 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
             )
         if not isinstance(left, Value) or not isinstance(right, Value):
             raise self.error(node, "expected APyFixed or APyFloat operands")
-        if isinstance(left.format, ComplexFixedFormat) and isinstance(
-            right.format, FixedFormat
+        if isinstance(left.format, ComplexFormat) and type(right.format) is type(
+            left.format.component
         ):
             right = self.promote_complex(node, right)
-        elif isinstance(right.format, ComplexFixedFormat) and isinstance(
-            left.format, FixedFormat
+        elif isinstance(right.format, ComplexFormat) and type(left.format) is type(
+            right.format.component
         ):
             left = self.promote_complex(node, left)
         if type(left.format) is not type(right.format):
             raise self.error(
                 node, "mixed APyFixed and APyFloat arithmetic is not supported"
             )
-        if isinstance(left.format, FloatFormat):
+        if isinstance(left.format, FloatingFormat):
             mode = _float_mode(self.float_mode)
             # Let APyTypes combine exponent, mantissa and bias independently.
             proto = float_binary(
@@ -2422,10 +2459,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
         return self.emit(node, opcode, (left, right), proto)
 
     def literal(self, node, number, fmt):
-        if type(number) is complex and not isinstance(fmt, ComplexFixedFormat):
-            raise self.error(
-                node, "a complex literal requires a complex fixed-point operand"
-            )
+        if type(number) is complex and not isinstance(fmt, ComplexFormat):
+            raise self.error(node, "a complex literal requires a complex operand")
         return self.constant(node, fmt.from_float(number))
 
     def visit_FunctionDef(self, node):
@@ -2634,16 +2669,14 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                     args
                     or kwargs
                     or not isinstance(callee, Value)
-                    or not isinstance(callee.word, ComplexFixedFormat)
+                    or not isinstance(callee.word, ComplexFormat)
                 ):
-                    raise self.error(
-                        node, "conj() requires a complex fixed-point value"
-                    )
+                    raise self.error(node, "conj() requires a complex value")
                 return self.complex_part(node, callee, "conj")
             if not is_array(callee):
                 raise self.error(node, "expected an APyTypes array")
             if node.func.attr in ("hermitian_transpose", "transpose"):
-                if args or kwargs or not isinstance(callee.word, ComplexFixedFormat):
+                if args or kwargs or not isinstance(callee.word, ComplexFormat):
                     raise self.error(
                         node, "expected a complex array transpose without arguments"
                     )
@@ -2714,7 +2747,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                     )
                 fn = (
                     self.float_cast
-                    if isinstance(value.format, FloatFormat)
+                    if isinstance(value.format, FloatingFormat)
                     else self.cast
                 )
                 return fn(node, value, *args, **kwargs)

@@ -8,6 +8,8 @@ from .ir import (
     BoolFormat,
     CompileError,
     ComplexFixedFormat,
+    ComplexFloatFormat,
+    ComplexFormat,
     FixedFormat,
     FloatFormat,
     Format,
@@ -38,7 +40,7 @@ _OVERFLOW = {"WRAP": "AP_WRAP", "SAT": "AP_SAT"}
 
 
 def _type(fmt: Format, *modes: str) -> str:
-    if isinstance(fmt, ComplexFixedFormat):
+    if isinstance(fmt, ComplexFormat):
         return f"std::complex<{_type(fmt.component)}>"
     if isinstance(fmt, IndexFormat):
         return "long long"
@@ -82,21 +84,25 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
     for op in kernel.scalar_operations():
         fmt = op.result.word
         formats.add(type(fmt))
+        if isinstance(fmt, ComplexFloatFormat):
+            _check_float(fmt.component, allow_flush_to_zero, op)
         if isinstance(fmt, FloatFormat):
             _check_float(fmt, allow_flush_to_zero, op)
     for v in kernel.inputs:
         formats.add(type(v.word))
+        if isinstance(v.word, ComplexFloatFormat):
+            _check_float(v.word.component, allow_flush_to_zero)
         if isinstance(v.word, FloatFormat):
             _check_float(v.word, allow_flush_to_zero)
 
     headers = []
     reserved = {"ap_fixed", "ap_ufixed", "ap_int", "ap_uint"}
-    if ComplexFixedFormat in formats:
+    if ComplexFixedFormat in formats or ComplexFloatFormat in formats:
         headers.append("#include <complex>")
         reserved.add("std")
     if FixedFormat in formats or ComplexFixedFormat in formats:
         headers.append("#include <ap_fixed.h>")
-    if FloatFormat in formats:
+    if FloatFormat in formats or ComplexFloatFormat in formats:
         reserved.add("ap_float")
         headers.extend(
             [

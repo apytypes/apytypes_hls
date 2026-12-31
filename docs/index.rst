@@ -13,6 +13,9 @@ in the source. It does not run the function or specialize it to sample values.
    * - Task
      - Fixed point
      - Floating point
+   * - Real and complex scalars and arrays
+     - ``APyFixed``, ``APyCFixed``
+     - ``APyFloat``, ``APyCFloat``
    * - Inspect intermediate widths and replay with new inputs
      - Yes
      - Yes

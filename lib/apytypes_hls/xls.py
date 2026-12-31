@@ -9,7 +9,7 @@ from .ir import (
     CheckBound,
     Comparison,
     CompileError,
-    FloatFormat,
+    FloatingFormat,
     If,
     IndexFormat,
     Instruction,
@@ -228,7 +228,7 @@ class _Emitter:
         fmt = op.result.format
         if isinstance(fmt, IndexFormat):
             return self.index(op)
-        if isinstance(op.result.word, FloatFormat):
+        if isinstance(op.result.word, FloatingFormat):
             raise CompileError("XLS does not support floating point", op.location)
         code = op.opcode
         if code in ("zeros", "alloc"):
@@ -355,7 +355,7 @@ def emit_ir(kernel: Kernel) -> str:
     name = _identifier(kernel.name, set())
     if kernel.memory_directives:
         raise CompileError("explicit memory directives require Vitis")
-    if any(isinstance(v.word, FloatFormat) for v in kernel.inputs):
+    if any(isinstance(v.word, FloatingFormat) for v in kernel.inputs):
         raise CompileError("XLS does not support floating-point ports")
     emitter = _Emitter(kernel)
     params = ", ".join(

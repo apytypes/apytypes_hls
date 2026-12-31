@@ -2,7 +2,8 @@ Arrays and memory ports
 =======================
 
 An array port has a fixed shape and a scalar word format. Supply an
-:class:`~apytypes.APyFixedArray` or :class:`~apytypes.APyFloatArray` sample,
+:class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFixedArray`,
+:class:`~apytypes.APyFloatArray` or :class:`~apytypes.APyCFloatArray` sample,
 or describe the port with :class:`~apytypes_hls.ArrayFormat`. The compiler
 reads only the shape and bit specifiers of samples, never the coefficients
 or signal values.

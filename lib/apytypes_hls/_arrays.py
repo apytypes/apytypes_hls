@@ -8,6 +8,7 @@ from math import prod
 import apytypes
 from apytypes import (
     APyCFixedArray,
+    APyCFloatArray,
     APyFixed,
     APyFixedAccumulatorContext,
     APyFixedArray,
@@ -21,8 +22,10 @@ from .ir import (
     ArrayFormat,
     CompileError,
     ComplexFixedFormat,
+    ComplexFloatFormat,
     FixedFormat,
     FloatFormat,
+    FloatingFormat,
     For,
     IndexFormat,
     Operation,
@@ -35,13 +38,17 @@ from .ir import (
     scalar_format,
 )
 
-ARRAY_TYPES = (APyFixedArray, APyCFixedArray, APyFloatArray)
+ARRAY_TYPES = (APyFixedArray, APyCFixedArray, APyFloatArray, APyCFloatArray)
 ARRAY_CONSTRUCTORS = (
     apytypes.zeros,
     apytypes.ones,
     apytypes.zeros_like,
     apytypes.ones_like,
     *ARRAY_TYPES,
+    APyCFloatArray.from_float,
+    APyCFloatArray.from_complex,
+    APyCFloatArray.zeros,
+    APyCFloatArray.ones,
     APyCFixedArray.from_float,
     APyCFixedArray.from_complex,
     APyCFixedArray.zeros,
@@ -155,6 +162,8 @@ class ArrayLowering:
         if any(isinstance(v, Value) for v in _leaves((*args, *kwargs.values()))):
             raise self.error(node, "array constructors require static arguments")
         if callee in (
+            APyCFloatArray.zeros,
+            APyCFloatArray.ones,
             APyCFixedArray.zeros,
             APyCFixedArray.ones,
             APyFixedArray.zeros,
@@ -489,7 +498,9 @@ class ArrayLowering:
         inner = tuple(n for i, n in enumerate(shape) if i in reduced)
         outer = tuple(n for i, n in enumerate(shape) if i not in reduced)
         fmt = memory.word
-        if isinstance(fmt, FloatFormat) and self.float_mode.name.startswith("STOCH_"):
+        if isinstance(fmt, FloatingFormat) and self.float_mode.name.startswith(
+            "STOCH_"
+        ):
             raise self.error(node, "stochastic quantization requires random state")
         if isinstance(fmt, (FixedFormat, ComplexFixedFormat)):
             fmt = type(fmt)(
@@ -514,7 +525,7 @@ class ArrayLowering:
 
     def accumulate(self, node, acc, term, mode):
         fmt = acc.format
-        if isinstance(fmt, FloatFormat):
+        if isinstance(fmt, FloatingFormat):
             return self.emit(
                 node, "fadd", (acc, term), fmt.from_bits(0), quantization=mode
             )
@@ -530,10 +541,10 @@ class ArrayLowering:
             or type(left.word) is not type(right.word)
         ):
             raise self.error(node, "expected two arrays of the same numeric family")
-        floating = isinstance(left.word, FloatFormat)
+        floating = isinstance(left.word, FloatingFormat)
         a, b = left.word.from_bits(0), right.word.from_bits(0)
         product_fmt = (
-            FloatFormat.of(float_binary("mul", a, b, QuantizationMode.TIES_EVEN))
+            scalar_format(float_binary("mul", a, b, QuantizationMode.TIES_EVEN))
             if floating
             else scalar_format(a * b)
         )
@@ -542,6 +553,8 @@ class ArrayLowering:
             fmt = context.format
             if isinstance(product_fmt, ComplexFixedFormat):
                 fmt = ComplexFixedFormat(fmt.int_bits, fmt.frac_bits)
+            elif isinstance(product_fmt, ComplexFloatFormat):
+                fmt = ComplexFloatFormat(fmt.exp_bits, fmt.man_bits, fmt.bias)
             mode = context.quantization
         elif floating:
             fmt, mode = product_fmt, self.float_mode
