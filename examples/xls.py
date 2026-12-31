@@ -64,4 +64,5 @@ for name, text in kernel.export_project("xls").items():
 # one bit. Fixed-point casts support the same rounding modes as the
 # :doc:`integer C backend </portable>` with ``WRAP`` or ``SAT``. Real division
 # scales the numerator before signed integer division (``sdiv``). The exporter
-# rejects floating point, complex division and unsupported cast policies.
+# uses two such divisions for a complex quotient. Floating point and
+# unsupported cast policies are rejected.

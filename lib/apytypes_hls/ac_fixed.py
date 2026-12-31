@@ -5,7 +5,7 @@ from apytypes import QuantizationMode
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
 from ._complex import has_complex
-from ._fixed_common import check_saturation
+from ._fixed_common import check_saturation, division_shift
 from .ir import (
     BoolFormat,
     CompileError,
@@ -112,7 +112,7 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                     f"    ac_int<{b}, true> {name}_den = {args[1]}.slc<{b}>(0);",
                     f"{decl} = 0;",
                     f"    if ({name}_den != 0)",
-                    f"        {name}.set_slc(0, {wide}(({name}_num << {b}) / {name}_den));",
+                    f"        {name}.set_slc(0, {wide}(({name}_num << {division_shift(op)}) / {name}_den));",
                 ]
             )
             return

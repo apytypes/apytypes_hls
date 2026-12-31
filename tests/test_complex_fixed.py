@@ -25,6 +25,10 @@ def multiply(x, y):
     return x * y
 
 
+def divide(x, y):
+    return x / y
+
+
 def datapath(x, y):
     return ((-x * y.conj() + (0.25 - 0.5j)) >> 1).cast(
         2, 2, QuantizationMode.TIES_EVEN, OverflowMode.SAT
@@ -203,22 +207,84 @@ def test_backends():
         kernel.export_cpp("dynamatic", complex_layout="native")
 
 
+@pytest.mark.parametrize("mode, products", [("4m", 6), ("3m", 5)])
+def test_division(mode, products):
+    a, b = C(2, 1), C(1, 1)
+    kernel = hls.compile(divide, inputs={"x": a, "y": b})
+    assert kernel.output.format == C(4, 2)
+    split = kernel.lower_complex(multiplication=mode)
+    assert split.operation_counts()["mul"] == products
+    divisions = [op for op in split.scalar_operations() if op.opcode == "div"]
+    assert len(divisions) == 2
+    assert divisions[0].operands[1] == divisions[1].operands[1]
+    assert divisions[0].immediate == b.component.bits
+    module = parse_module(split.export_mlir())
+    for i, j in product(range(64), range(1, 16)):
+        x, y = a.from_bits(i), b.from_bits(j)
+        expected = x / y
+        re, im = split.evaluate(x_re=x.real, x_im=x.imag, y_re=y.real, y_im=y.imag)
+        assert re.is_identical(expected.real) and im.is_identical(expected.imag)
+    x, y = a.from_bits(36), b.from_bits(11)
+    re, im = interpret(module, x.real, x.imag, y.real, y.imag)
+    assert re.is_identical((x / y).real) and im.is_identical((x / y).imag)
+    with pytest.raises(ZeroDivisionError):
+        split.evaluate(
+            x_re=x.real, x_im=x.imag, y_re=b.from_bits(0).real, y_im=b.from_bits(0).imag
+        )
+
+
+def test_division_widths_and_negation():
+    def run(x, y):
+        return -x / y, x / -y
+
+    a, b = C(-1, 4), C(5, -2)
+    split = hls.compile(run, inputs={"x": a, "y": b}).lower_complex()
+    for i, j in product((4, 32, 36, 7), (1, 4, 9, 36)):
+        x, y = a.from_bits(i), b.from_bits(j)
+        results = split.evaluate(x_re=x.real, x_im=x.imag, y_re=y.real, y_im=y.imag)
+        for (re, im), z in zip(results, run(x, y), strict=True):
+            assert re.is_identical(z.real) and im.is_identical(z.imag)
+
+    kernel = hls.compile(divide, inputs={"x": C(4, 12), "y": C(4, 12)})
+    assert kernel.export_xls().count("sdiv(") == 2
+    for target in ("vitis", "catapult", "bambu", "dynamatic"):
+        assert kernel.export_cpp(target).count(" / ") == 2
+    assert "uint64_t" in kernel.export_c("bambu")
+
+
+def test_division_array():
+    x = APyCFixedArray.from_complex([1 + 1j, -1.5j, -4 - 4j], 3, 3)
+    y = APyCFixedArray.from_complex([1 + 1j, -1j, -2 - 2j], 2, 2)
+    k = hls.compile(divide, inputs={"x": x, "y": y})
+    expected = x / y
+    assert interpret(parse_module(k.export_mlir()), x, y)[0].is_identical(expected)
+    re, im = k.lower_complex().evaluate(
+        x_re=x.real, x_im=x.imag, y_re=y.real, y_im=y.imag
+    )
+    assert re.is_identical(expected.real) and im.is_identical(expected.imag)
+
+
+def test_division_real_promotion():
+    def ratios(x, y):
+        return x / y, y / x
+
+    x = APyCFixed.from_complex(-2 + 0.75j, 3, 5)
+    y = APyFixed.from_float(-1.5, 2, 2)
+    kernel = hls.compile(ratios, inputs={"x": x, "y": y})
+    split = kernel.lower_complex(multiplication="3m")
+    actual = split.evaluate(x_re=x.real, x_im=x.imag, y=y)
+    for (re, im), z in zip(actual, ratios(x, y), strict=True):
+        assert re.is_identical(z.real) and im.is_identical(z.imag)
+    assert split.export_xls().count("sdiv(") == 4
+
+
 def test_unsupported():
     def order(x):
         return x > 0
 
-    def divide(x):
-        return x / x
-
     x = C(2, 3).from_float(1 + 1j)
     with pytest.raises(hls.CompileError, match="not ordered"):
         hls.compile(order, inputs={"x": x})
-    k = hls.compile(divide, inputs={"x": x})
-    assert interpret(parse_module(k.export_mlir()), x)[0].is_identical(divide(x))
-    for export in (k.export_cpp, k.export_xls, k.lower_complex):
-        with pytest.raises(hls.CompileError, match="div") as exc:
-            export()
-        assert exc.value.location
 
 
 @pytest.mark.parametrize("target", ["catapult", "vitis", "bambu", "dynamatic"])
@@ -228,6 +294,7 @@ def test_complex_simulation(tmp_path, target):
 
     fmt = C(2, 1)
     kernel = hls.compile(datapath, inputs={"x": fmt, "y": fmt})
+    quotient = hls.compile(divide, inputs={"x": fmt, "y": fmt})
     cpp = target in ("catapult", "vitis")
     if cpp:
         ac = target == "catapult"
@@ -237,12 +304,14 @@ def test_complex_simulation(tmp_path, target):
         command = [os.getenv("CXX", "g++"), "-std=c++14", "-I", include]
         vector = hls.compile(dot, inputs={"v": hls.ArrayFormat(fmt, 2)})
         source = kernel.export_cpp(target) + vector.export_cpp(target)
+        source += quotient.export_cpp(target)
         word = "ac_fixed<3, 2>" if ac else "ap_fixed<3, 2>"
         pair = "ac_complex" if ac else "std::complex"
         init = "v.set_slc(0, ac_int<3, false>(n))" if ac else "v.range() = n"
         call = f"""
             {pair}<{word}> x(raw(i), raw(i >> 3)), y(raw(j), raw(j >> 3));
             auto z = datapath(x, y);
+            auto q = divide(x, y);
             {pair}<{word}> v[2] = {{x, y}};
             auto d = dot(v);
         """
@@ -250,18 +319,22 @@ def test_complex_simulation(tmp_path, target):
         if ac:
             call += "unsigned re = z.r().slc<4>(0).to_uint(), im = z.i().slc<4>(0).to_uint();"
             call += "unsigned mag = d.r().slc<4>(0).to_uint();"
+            call += "unsigned qr = q.r().slc<7>(0).to_uint(), qi = q.i().slc<7>(0).to_uint();"
         else:
             call += "unsigned re = z.real().range().to_uint(), im = z.imag().range().to_uint();"
             call += "unsigned mag = d.real().range().to_uint();"
+            call += "unsigned qr = q.real().range().to_uint(), qi = q.imag().range().to_uint();"
         call += 'printf("%u ", mag & 15);'
     else:
         compiler = shutil.which("clang" if target == "dynamatic" else "gcc")
         if not compiler:
             pytest.skip("C compiler not installed")
         command = [compiler, "-std=c2x" if target == "dynamatic" else "-std=c99"]
-        source = kernel.export_c(target)
+        source = kernel.export_c(target) + quotient.export_c(target)
         word = "uint32_t" if target == "bambu" else "unsigned _BitInt(4)"
         call = f"{word} re, im; datapath(i & 7, i >> 3, j & 7, j >> 3, &re, &im);"
+        word = "uint32_t" if target == "bambu" else "unsigned _BitInt(7)"
+        call += f"{word} qr, qi; divide(i & 7, i >> 3, j & 7, j >> 3, &qr, &qi);"
     source += (
         """
         #include <stdio.h>
@@ -271,6 +344,7 @@ def test_complex_simulation(tmp_path, target):
         + call
         + """
                 printf("%u %u ", (unsigned)re & 15, (unsigned)im & 15);
+                printf("%u %u ", (unsigned)qr & 127, (unsigned)qi & 127);
             }
             return 0;
         }
@@ -289,4 +363,5 @@ def test_complex_simulation(tmp_path, target):
                 dot(APyCFixedArray([x.to_bits(), y.to_bits()], 2, 1)).real.to_bits()
             )
         expected.extend(datapath(x, y).to_bits())
+        expected.extend((x / y).to_bits() if j else (0, 0))
     assert list(map(int, actual.split())) == expected

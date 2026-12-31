@@ -27,6 +27,7 @@ from xdsl.irdl import (
     irdl_attr_definition,
     irdl_op_definition,
     operand_def,
+    opt_attr_def,
     result_def,
     var_operand_def,
 )
@@ -196,10 +197,15 @@ def _verify_scalar(op):
                 "fixed-point operands and result must have the same numeric family"
             )
     if code in ARITHMETIC:
-        # Fixed arithmetic has a prescribed, full-precision result before casts.
+        # A lowered division may request just the required quotient bits.
         args = [v.type.data.from_bits(1) for v in op.operands]
         if "amount" in attrs:
-            args.append(attrs["amount"].value.data)
+            amount = attrs["amount"].value.data
+            if code == "div" and (
+                not isinstance(fmt, FixedType) or not 0 <= amount <= args[1].bits
+            ):
+                raise VerifyException("invalid real division shift")
+            args.append(amount)
         if scalar_format(ARITHMETIC[code](*args)) != fmt.data:
             raise VerifyException("incorrect fixed-point arithmetic result format")
     elif code in ("fadd", "fsub", "fmul", "fdiv"):
@@ -290,6 +296,8 @@ def _operation(code):
             args = (result,) * (1 if unary else 2)
             if code in ("shl", "shr"):
                 fields["amount"] = attr_def(builtin.IntegerAttr)
+            if code == "div":
+                fields["amount"] = opt_attr_def(builtin.IntegerAttr)
             if code == "cast":
                 fields["overflow"] = attr_def(builtin.StringAttr)
             if code in ("cast", "fcast") or (result is FloatType and not unary):
@@ -371,7 +379,7 @@ def _evaluate(self, interpreter, op, args):
         if code == "fcast":
             return (args[0].cast(fmt.exp_bits, fmt.man_bits, fmt.bias, mode),)
         return (float_binary(code[1:], *args, mode),)
-    if code in ("shl", "shr"):
+    if "amount" in attrs:
         args = (*args, attrs["amount"].value.data)
     return (ARITHMETIC[code.removeprefix("f")](*args),)
 

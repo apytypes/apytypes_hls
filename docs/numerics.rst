@@ -45,8 +45,9 @@ The widths specify one component, as in :class:`~apytypes.APyCFixed`.
 Inside the kernel, ``x.bits`` is the component width (8 here). The format's
 ``bits`` property counts total storage (16 per word).
 
-Use ``.real``, ``.imag``, ``.conj()``, shifts, casts, addition, subtraction and
-multiplication. Real fixed-point scalars promote with zero imaginary part.
+Use ``.real``, ``.imag``, ``.conj()``, shifts, casts, addition, subtraction,
+multiplication and division. Real fixed-point scalars promote with zero
+imaginary part.
 Complex scalars support equality and inequality, not ordering. Conjugation
 widens both components to accommodate negating the most negative imaginary
 value. Array negation widens too. In APyTypes 0.5.1 scalar negation keeps
@@ -54,8 +55,22 @@ the original width but can retain an extra internal bit for the minimum
 value. Lowering preserves that bit in arithmetic expressions. Ports, array
 stores and control-flow boundaries carry only the declared width. Widen
 before negating if the positive magnitude must survive those boundaries.
-Division is available for replay and high-level MLIR, not hardware export.
 Complex floating point is not supported.
+
+For ``(a + bj) / (c + dj)``, the exporters compute ``ac + bd`` and
+``bc - ad`` at full precision and divide both by the same ``c² + d²``.
+They retain the carry from adding the squares even if both divisor
+components are the most negative representable value. Each signed
+numerator is shifted by the original divisor component width, not the
+width of the sum of squares. Each quotient truncates toward zero and
+has the same format as ``a / c``. A zero complex divisor raises
+``ZeroDivisionError`` in replay and produces ``0 + 0j`` in hardware.
+
+The three-product option also applies to the numerator, reducing the
+total from six real multiplications to five. For input component widths
+``A`` and ``B``, a direct division needs ``A + 2*B + 2`` bits for each
+widened real divider. For example, two 16-bit components per operand
+require 50-bit dividers and give 33-bit result components.
 
 Complex arrays support indexing, slices, broadcasting, stores, sums, matrix
 products and convolution. Use ``x.T`` for transpose and ``x.H`` for conjugate

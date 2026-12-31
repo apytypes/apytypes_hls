@@ -522,6 +522,7 @@ def _xls_vectors(*, include_zero_divisors=True):
     yield filter_kernel(), [((40, 8, 8), 28)]
     yield _xls_array_vectors()
     yield _xls_complex_vectors()
+    yield _xls_complex_division(include_zero_divisors)
     yield from _vectors(include_zero_divisors=include_zero_divisors)
 
     def signed_count(n):
@@ -546,6 +547,24 @@ def _xls_vectors(*, include_zero_divisors=True):
             for x, y in product(_edges(fmt), repeat=2)
         ],
     )
+
+
+def _xls_complex_division(include_zero_divisors):
+    def complex_divide(x, y):
+        return x / y
+
+    a, b = hls.ComplexFixedFormat(2, 1), hls.ComplexFixedFormat(1, 1)
+    kernel = hls.compile(complex_divide, inputs={"x": a, "y": b})
+    cases = []
+    for i, j in product(range(64), range(0 if include_zero_divisors else 1, 16)):
+        if j:
+            z = a.from_bits(i) / b.from_bits(j)
+            re, im = z.to_bits()
+            raw = re | (im << z.bits)
+        else:
+            raw = 0
+        cases.append(((i, j), raw))
+    return kernel, cases
 
 
 def _xls_complex_vectors():

@@ -3,6 +3,7 @@
 from apytypes import QuantizationMode
 
 from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
+from ._fixed_common import division_shift
 from .ir import (
     BoolFormat,
     CompileError,
@@ -152,7 +153,7 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
                     f"    ap_int<{b}> {name}_den = {args[1]}.range();",
                     f"{decl} = 0;",
                     f"    if ({name}_den != 0)",
-                    f"        {name}.range() = ({name}_num << {b}) / {name}_den;",
+                    f"        {name}.range() = ({name}_num << {division_shift(op)}) / {name}_den;",
                 ]
             )
             return

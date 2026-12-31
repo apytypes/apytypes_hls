@@ -133,9 +133,16 @@ The IR and MLIR retain complex values. Algorithmic C uses widening
 with explicit full-width component arithmetic. Bambu and Dynamatic split
 ports, while XLS packs each word with real in the low bits.
 
-Use `k.lower_complex()` to inspect or export a real-only kernel. It uses
-four real multiplications by default. `k.lower_complex(multiplication="3m")`
-uses three wider multiplications instead. See the [complex fixed-point
+Complex division (`x / y`) works on scalars and elementwise on arrays.
+All backends share one sum of squares between two signed divisions.
+Each component has the same format as a real division of the input
+components. A zero divisor raises `ZeroDivisionError` in replay and
+produces two zero components in hardware.
+
+Use `k.lower_complex()` to inspect or export a real-only kernel. Each
+complex product, including the numerator of a division, uses four real
+multiplications by default. `k.lower_complex(multiplication="3m")` uses
+three wider multiplications instead. See the [complex fixed-point
 guide](docs/numerics.rst#complex-fixed-point) for supported operations and layout.
 
 ## Floating-point scalars

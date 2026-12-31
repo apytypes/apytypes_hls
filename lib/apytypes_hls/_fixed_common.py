@@ -1,8 +1,13 @@
-"""Cast checks shared by fixed-point exporters."""
+"""Arithmetic rules shared by fixed-point exporters."""
 
 from apytypes import QuantizationMode
 
 from .ir import CompileError, Operation
+
+
+def division_shift(op: Operation) -> int:
+    """Scale raw numerators before division, including complex components."""
+    return op.operands[1].format.bits if op.immediate is None else op.immediate
 
 
 def integer_rounding(op: Operation, target: str) -> str:

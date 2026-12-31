@@ -436,11 +436,27 @@ COMPLEX_OPS = {
     ),
 }
 
+
+def _divide(x, y, shift=None):
+    """Optionally generate fewer quotient bits for a lowered real division."""
+    quotient = x / y
+    if shift is None:
+        return quotient
+    # Truncation toward zero is composable. Dropping these bits in replay
+    # matches shifting the dividend less before the hardware divide.
+    return quotient.cast(
+        quotient.int_bits,
+        quotient.frac_bits - (y.bits - shift),
+        QuantizationMode.TRN_ZERO,
+        OverflowMode.WRAP,
+    )
+
+
 ARITHMETIC = {
     "add": operator.add,
     "sub": operator.sub,
     "mul": operator.mul,
-    "div": operator.truediv,
+    "div": _divide,
     "neg": operator.neg,
     "pos": operator.pos,
     "shl": operator.lshift,
@@ -483,6 +499,8 @@ class Operation:
         Expression that produced this instruction.
     immediate : int, optional
         Raw constant bits, a signed integer literal or a shift distance.
+        For lowered real division, the raw numerator shift (by default
+        the divisor width).
     quantization : :class:`~apytypes.QuantizationMode`, optional
         Effective rounding mode for arithmetic or conversion.
     overflow : :class:`~apytypes.OverflowMode`, optional
@@ -968,7 +986,8 @@ class Kernel:
         ----------
         multiplication : {"4m", "3m"}
             Use four real products or trade one product for wider inputs
-            and three pre-additions. Both retain full fixed-point precision.
+            and three pre-additions. Also applies to division numerators.
+            Both retain full fixed-point precision.
 
         Returns
         -------
@@ -1114,7 +1133,7 @@ class Kernel:
         Raises
         ------
         :exc:`~apytypes_hls.CompileError`
-            If the kernel uses floating point, complex division or an unsupported cast.
+            If the kernel uses floating point or an unsupported cast.
         """
         from .xls import emit_ir
 

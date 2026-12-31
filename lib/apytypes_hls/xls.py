@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from ._complex import lower_complex
-from ._fixed_common import check_saturation, integer_rounding
+from ._fixed_common import check_saturation, division_shift, integer_rounding
 from .ir import (
     BoolFormat,
     CheckBound,
@@ -267,7 +267,7 @@ class _Emitter:
             return self.node(fmt.bits, f"smul({x}, {self.values[op.operands[1]]})")
         if code == "div":
             y = self.values[op.operands[1]]
-            num = self.resize(self.pad(x, y.width), fmt.bits)
+            num = self.resize(self.pad(x, division_shift(op)), fmt.bits)
             den = self.resize(y, fmt.bits)
             quotient = self.node(fmt.bits, f"sdiv({num}, {den})")
             nonzero = self.node(1, f"or_reduce({y})")

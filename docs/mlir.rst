@@ -55,7 +55,11 @@ Representation
   preserve complex words; ``apy.real``, ``apy.imag``, ``apy.complex`` and
   ``apy.conj`` project, construct and conjugate them. The interpreter accepts
   complex fixed-point scalars and arrays directly. To emit real-only MLIR,
-  use ``k.lower_complex().export_mlir()``.
+  use ``k.lower_complex().export_mlir()``. A complex ``apy.div`` then becomes
+  two real ``apy.div`` operations sharing a sum of squares. Their optional
+  ``amount`` attribute specifies how many bits to shift the raw numerator
+  before truncating toward zero. Without it, real division shifts by the
+  full divisor width.
 * ``!apy.index<L, U>`` is a signed integer with inclusive bounds. Logical
   values use ``i1``. An ``apy.induction`` operation maps a zero-based loop
   counter to the original start and stride, including descending ranges.

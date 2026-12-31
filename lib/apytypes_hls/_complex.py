@@ -223,39 +223,66 @@ def lower_complex(
                     yield Operation("imag", (value,), y, loc)
                     operands.append((x, y))
             a, b = operands[0]
-            if code == "mul" and multiplication == "3m":
+            if code in ("mul", "div"):
                 c, d = operands[1]
-
-                # The pre-adders extend one operand of each product by one
-                # bit. The final carry cannot be used: the differences are
-                # exactly ac-bd and ad+bc, both representable in fmt.
-                def wider(f):
-                    return FixedFormat(f.int_bits + 1, f.frac_bits)
-
-                cd = temp("cd", wider(c.format))
-                ab = temp("ab", wider(a.format))
-                ba = temp("ba", wider(a.format))
-                yield Operation("add", (c, d), cd, loc)
-                yield Operation("add", (a, b), ab, loc)
-                yield Operation("sub", (b, a), ba, loc)
-                p, q, r = (temp(s) for s in ("p", "q", "r"))
-                yield Operation("mul", (a, cd), p, loc)
-                yield Operation("mul", (ab, d), q, loc)
-                yield Operation("mul", (ba, c), r, loc)
-                for op_name, rhs, dst in (("sub", q, re), ("add", r, im)):
-                    wide = Value(dst.name + "_wide", wider(fmt))
-                    yield Operation(op_name, (p, rhs), wide, loc)
-                    yield cast(wide, dst)
-            elif code == "mul":
-                c, d = operands[1]
-                product = FixedFormat(fmt.int_bits - 1, fmt.frac_bits)
-                ac, bd, ad, bc = (temp(s, product) for s in ("ac", "bd", "ad", "bc"))
-                yield Operation("mul", (a, c), ac, loc)
-                yield Operation("mul", (b, d), bd, loc)
-                yield Operation("sub", (ac, bd), re, loc)
-                yield Operation("mul", (a, d), ad, loc)
-                yield Operation("mul", (b, c), bc, loc)
-                yield Operation("add", (ad, bc), im, loc)
+                # Division multiplies by the conjugate. Change the signs
+                # in the adders, rather than negating a minimum-width d.
+                divide = code == "div"
+                product = FixedFormat(
+                    a.format.int_bits + c.format.int_bits,
+                    a.format.frac_bits + c.format.frac_bits,
+                )
+                full = wider(product)
+                real = temp("num_re", full) if divide else re
+                imag = temp("num_im", full) if divide else im
+                if multiplication == "3m":
+                    cd = temp("cd", wider(c.format))
+                    ab = temp("ab", wider(a.format))
+                    ba = temp("ba", wider(a.format))
+                    yield Operation("sub" if divide else "add", (c, d), cd, loc)
+                    yield Operation("add", (a, b), ab, loc)
+                    yield Operation("sub", (b, a), ba, loc)
+                    p, q, r = (temp(s, full) for s in ("p", "q", "r"))
+                    yield Operation("mul", (a, cd), p, loc)
+                    yield Operation("mul", (ab, d), q, loc)
+                    yield Operation("mul", (ba, c), r, loc)
+                    # The exact components fit in full despite the extra
+                    # carry bit on the final adders.
+                    combine = "add" if divide else "sub"
+                    for op_name, rhs, dst in ((combine, q, real), ("add", r, imag)):
+                        wide = Value(dst.name + "_wide", wider(full))
+                        yield Operation(op_name, (p, rhs), wide, loc)
+                        yield cast(wide, dst)
+                else:
+                    ac, bd, ad, bc = (
+                        temp(s, product) for s in ("ac", "bd", "ad", "bc")
+                    )
+                    yield Operation("mul", (a, c), ac, loc)
+                    yield Operation("mul", (b, d), bd, loc)
+                    yield Operation("add" if divide else "sub", (ac, bd), real, loc)
+                    yield Operation("mul", (a, d), ad, loc)
+                    yield Operation("mul", (b, c), bc, loc)
+                    yield Operation("sub" if divide else "add", (bc, ad), imag, loc)
+                if divide:
+                    square = FixedFormat(2 * c.format.int_bits, 2 * c.format.frac_bits)
+                    cc, dd = temp("cc", square), temp("dd", square)
+                    den = temp("den", wider(square))
+                    yield Operation("mul", (c, c), cc, loc)
+                    yield Operation("mul", (d, d), dd, loc)
+                    yield Operation("add", (cc, dd), den, loc)
+                    # Scale by the original divisor's component width, not
+                    # the width of the sum of squares. Derive it from the
+                    # result binary point so negation guard bits don't count.
+                    shift = fmt.frac_bits + den.format.frac_bits - full.frac_bits
+                    quotient = FixedFormat(
+                        full.int_bits + den.format.frac_bits + 1, fmt.frac_bits
+                    )
+                    for numerator, dst in ((real, re), (imag, im)):
+                        wide = Value(dst.name + "_quot", quotient)
+                        yield Operation(
+                            "div", (numerator, den), wide, loc, immediate=shift
+                        )
+                        yield cast(wide, dst)
             elif code == "conj":
                 yield cast(a, re)
                 yield Operation("neg", (b,), im, loc)
@@ -276,6 +303,9 @@ def lower_complex(
                 )
         if not split:
             yield Operation("complex", (re, im), result, loc)
+
+    def wider(f):
+        return FixedFormat(f.int_bits + 1, f.frac_bits)
 
     def output(v):
         return parts(v) if split and isinstance(v.word, ComplexFixedFormat) else v

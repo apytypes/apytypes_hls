@@ -1,7 +1,7 @@
 """Fixed-point C with portable unsigned words or exact-width Clang integers."""
 
 from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
-from ._fixed_common import integer_rounding
+from ._fixed_common import division_shift, integer_rounding
 from .ir import (
     ArrayFormat,
     BoolFormat,
@@ -73,7 +73,11 @@ class _Emitter:
         wide = _bitint(op.result.format.bits) if exact else _uint(self.word)
         sx = f"({x} >> {(a if exact else self.word) - 1})"
         sy = f"({y} >> {(b if exact else self.word) - 1})"
-        num = self.let(name + "_num", f"({wide})({sx} ? -{x} : {x}) << {b}", ctype=wide)
+        num = self.let(
+            name + "_num",
+            f"({wide})({sx} ? -{x} : {x}) << {division_shift(op)}",
+            ctype=wide,
+        )
         den = self.let(
             name + "_den", f"{sy} ? -{y} : {y}", ctype=_bitint(b) if exact else ""
         )
