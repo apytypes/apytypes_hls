@@ -39,7 +39,8 @@ in the source. It does not run the function or specialize it to sample values.
      - Not supported
 
 Start with :doc:`getting-started` to follow an eight-bit filter step from
-Python source to raw output bits. The
+Python source to raw output bits. See :doc:`support` to check an operator,
+method or Python statement and compare backend restrictions. The
 `source repository <https://github.com/apytypes/apytypes_hls>`_ includes
 runnable examples. For the underlying scalar types and
 rounding rules, see the `APyTypes documentation <https://apytypes.org/>`_.
@@ -48,6 +49,7 @@ rounding rules, see the `APyTypes documentation <https://apytypes.org/>`_.
    :maxdepth: 2
 
    getting-started
+   support
    arrays
    numerics
    mlir
