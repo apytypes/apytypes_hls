@@ -261,8 +261,12 @@ class _Emitter:
             return self.node(1, f"not({x})")
         if code in _RELATIONS:
             return self.compare(Comparison(op.operands[0], code, op.operands[1]))
-        if code == "neg":
-            return self.node(fmt.bits, f"neg({self.resize(x, fmt.bits)})")
+        if code in ("neg", "abs"):
+            wide = self.resize(x, fmt.bits)
+            neg = self.node(fmt.bits, f"neg({wide})")
+            if code == "abs":
+                return self.select(self.slice(x, x.width - 1, 1), neg, wide)
+            return neg
         if code == "mul":
             return self.node(fmt.bits, f"smul({x}, {self.values[op.operands[1]]})")
         if code == "div":

@@ -50,6 +50,9 @@ Representation
   Constants carry raw bits in an integer attribute of the exact width;
   a negative printed integer denotes its two's-complement bit pattern.
   Casts and rounded operations carry the recorded numerical policies.
+  For real values, ``apy.abs`` adds one fixed-point integer bit and
+  ``apy.fabs`` preserves the floating-point format. The ``is_zero`` property
+  lowers to equality with zero using ``apy.cmp`` on each component.
 * ``!apy.cfixed<I, F>`` describes two signed fixed-point components. Constants
   pack the real component into the low bits. The typed arithmetic operations
   preserve complex words; ``apy.real``, ``apy.imag``, ``apy.complex`` and

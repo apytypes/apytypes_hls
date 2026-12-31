@@ -54,7 +54,7 @@ from .ir import (
 SCALAR_OPS = (
     *ARITHMETIC,
     *COMPLEX_OPS,
-    *("f" + op for op in ("add", "sub", "mul", "div", "neg", "pos")),
+    *("f" + op for op in ("add", "sub", "mul", "div", "neg", "pos", "abs")),
     *INDEX_ARITHMETIC,
     "const",
     "iconst",
@@ -233,7 +233,7 @@ def _verify_scalar(op):
         prototype = float_binary(code[1:], lhs, rhs, QuantizationMode.TIES_EVEN)
         if scalar_format(prototype) != fmt.data:
             raise VerifyException("incorrect floating-point arithmetic result format")
-    elif code in ("fneg", "fpos") and op.operands[0].type != fmt:
+    elif code in ("fneg", "fpos", "fabs") and op.operands[0].type != fmt:
         raise VerifyException("floating-point sign operations preserve the format")
 
 
@@ -308,6 +308,9 @@ def _operation(code):
             args, result = (FixedType | FloatType,) * 2, complex_word
         elif code == "conj":
             args, result = (complex_word,), complex_word
+        elif code in ("abs", "fabs"):
+            result = FixedType if code == "abs" else FloatType
+            args = (result,)
         elif code in INDEX_ARITHMETIC or code == "icast":
             result = BoundedIndexType
             args = (result,) * (1 if code == "icast" else 2)

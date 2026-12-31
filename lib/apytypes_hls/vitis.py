@@ -2,7 +2,14 @@
 
 from apytypes import QuantizationMode
 
-from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
+from ._c_common import (
+    cpp_abs,
+    emit_block,
+    finish,
+    input_ports,
+    output_ports,
+    temporary_prefix,
+)
 from ._fixed_common import division_shift
 from .ir import (
     BoolFormat,
@@ -167,6 +174,12 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("neg", "pos", "fneg", "fpos"):
             expr = ("-" if op.opcode in ("neg", "fneg") else "") + args[0]
+        elif op.opcode == "abs":
+            expr = cpp_abs(args[0], _type(fmt))
+        elif op.opcode == "fabs":
+            lines.append(f"{decl} = {args[0]};")
+            lines.append(f"    {name}.bits_ref()[{fmt.bits - 1}] = 0;")
+            return
         elif op.opcode in ("shl", "shr", "const"):
             # APyFixed shifts move the binary point; never shift the stored word.
             if op.opcode == "const":

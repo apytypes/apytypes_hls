@@ -81,6 +81,9 @@ def test_incompatible_formats_and_modes():
 
 @pytest.mark.parametrize("fmt, ctype", [(F(8, 23), "float"), (F(11, 52), "double")])
 def test_native_float_simulation(tmp_path, fmt, ctype):
+    def magnitude(x):
+        return abs(x), x.is_zero
+
     def count(x, n):
         with hls.max_iterations(8):
             while x < n:
@@ -121,7 +124,16 @@ def test_native_float_simulation(tmp_path, fmt, ctype):
     source += hls.compile(enabled, inputs={"x": fmt, "flag": True}).export_c(
         "dynamatic"
     )
-    source += "\nint main(void) {\n"
+    source += hls.compile(magnitude, inputs={"x": fmt}).export_c("dynamatic")
+    source += f"""
+int main(void) {{
+    {ctype} value;
+    bool zero;
+    magnitude(-0.0, &value, &zero);
+    if (!zero || signbit(value)) return 5;
+    magnitude(-1.25, &value, &zero);
+    if (zero || value != 1.25) return 6;
+"""
     for x, y in [(1.0, 3.0), (-1.25, 0.75), (0.0, -0.5)]:
         expected = count(fmt.from_float(x), 4)
         source += f"    if (count({x}, 4) != {expected}) return 4;\n"

@@ -35,7 +35,7 @@ Cast modes apply to subsequent casts, not to the division itself.
 Replay raises ``ZeroDivisionError`` for a zero divisor. Hardware cannot
 raise Python exceptions and produces a zero quotient instead. To specify a
 fallback for both, use an explicit guard such as
-``return x if y == 0 else (x / y).cast(x.int_bits, x.frac_bits)``.
+``return x if y.is_zero else (x / y).cast(x.int_bits, x.frac_bits)``.
 
 Complex fixed point
 -------------------

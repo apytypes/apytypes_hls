@@ -1,7 +1,14 @@
 """Algorithmic C floating-point export for finite, normal arithmetic."""
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
+from ._c_common import (
+    cpp_abs,
+    emit_block,
+    finish,
+    input_ports,
+    output_ports,
+    temporary_prefix,
+)
 from ._complex import has_complex
 from .ir import (
     BoolFormat,
@@ -126,6 +133,8 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
             expr = f"{wide}({args[0]}) / {args[1]}"
         elif op.opcode in ("fpos", "fcast", "fneg"):
             expr = ("-" if op.opcode == "fneg" else "") + args[0]
+        elif op.opcode == "fabs":
+            expr = cpp_abs(args[0], types[op.result])
         else:
             raise CompileError(
                 f"unsupported ac_float operation: {op.opcode}", op.location

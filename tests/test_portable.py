@@ -180,6 +180,15 @@ def test_cpp_division(tmp_path, target):
 def _vectors(*, include_zero_divisors=True):
     yield from _division_vectors(include_zero_divisors=include_zero_divisors)
 
+    def magnitude(x):
+        return abs(x)
+
+    for fmt in (F(1, 0), F(-1, 5), F(31, 0), F(32, 31)):
+        yield (
+            hls.compile(magnitude, inputs={"x": fmt}),
+            [((i,), abs(fmt.from_bits(i)).to_bits()) for i in _edges(fmt)],
+        )
+
     def datapath(v0, y):
         p = (v0 << 1) * (y >> 1)
         return (0.25 - p + (-v0)).cast(2, 1)

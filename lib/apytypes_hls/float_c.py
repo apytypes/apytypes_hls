@@ -20,7 +20,9 @@ def _literal(op: Operation, ctype: str) -> str:
 
 def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]:
     """Return C source together with the required synthesis options."""
-    prefix = temporary_prefix(kernel, reserved={"main"})
+    needs_math = any(op.opcode == "fabs" for op in kernel.scalar_operations())
+    reserved = {"main", "fabs", "fabsf"} if needs_math else {"main"}
+    prefix = temporary_prefix(kernel, reserved=reserved)
     # A TrueFloat specification applies to the whole function, including ports.
     # A wider result type must not silently widen an earlier product.
     rounding = None
@@ -78,6 +80,7 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
     lines = [
         comment,
         "#include <stdbool.h>",
+        *(["#include <math.h>"] if needs_math else []),
         "#pragma STDC FP_CONTRACT OFF",
         "#ifdef __cplusplus",
         'extern "C"',
@@ -95,6 +98,9 @@ def emit_float(kernel: Kernel, target: str, fmt: FloatFormat) -> tuple[str, str]
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("fpos", "fcast", "fneg"):
             expr = ("-" if op.opcode == "fneg" else "") + args[0]
+        elif op.opcode == "fabs":
+            fn = "fabsf" if single else "fabs"
+            expr = f"{fn}({args[0]})"
         else:
             raise CompileError(
                 f"unsupported {target} operation: {op.opcode}", op.location

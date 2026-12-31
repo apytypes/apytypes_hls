@@ -523,6 +523,7 @@ ARITHMETIC = {
     "div": _divide,
     "neg": operator.neg,
     "pos": operator.pos,
+    "abs": operator.abs,
     "shl": operator.lshift,
     "shr": operator.rshift,
 }
@@ -646,7 +647,7 @@ class Operation:
                 )
             # Unary signs are exact; only binary arithmetic rounds.
             opcode = self.opcode.removeprefix("f")
-            if opcode in ("neg", "pos"):
+            if opcode in ("neg", "pos", "abs"):
                 return ARITHMETIC[opcode](args[0])
             return float_binary(opcode, args[0], args[1], self.quantization)
         if self.opcode == "cast":

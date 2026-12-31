@@ -261,6 +261,11 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
             expr = args[0]
         elif op.opcode == "div":
             expr = emitter.divide(op, name, args, exact=bitint)
+        elif op.opcode == "abs":
+            # Unsigned negation fits even for the minimum input: its
+            # magnitude needs all the input bits, but not the new sign bit.
+            sign = op.operands[0].format.bits - 1
+            expr = f"({args[0]} >> {sign}) ? -{args[0]} : {args[0]}"
         else:
             expr = emitter.expression(op, name, args)
         emitter.let(

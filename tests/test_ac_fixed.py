@@ -130,7 +130,7 @@ def test_c_simulation(tmp_path):
         return x.cast(2, 1)
 
     def magnitude(x):
-        return -x if x < 0 else x
+        return abs(x)
 
     def enabled(x, y, flag):
         return (flag and -1 <= x < y) or (not flag and x == y)

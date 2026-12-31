@@ -53,6 +53,12 @@ def temporary_prefix(kernel: Kernel, *, reserved: set[str]) -> str:
     return prefix
 
 
+def cpp_abs(arg: str, result_type: str) -> str:
+    # Unary minus can widen. Give both arms the same type instead of
+    # relying on implicit conversions between different HLS widths.
+    return f"{arg} < 0 ? {result_type}(-{arg}) : {result_type}({arg})"
+
+
 def _dimensions(fmt):
     return "".join(f"[{n}]" for n in fmt.shape) if isinstance(fmt, ArrayFormat) else ""
 

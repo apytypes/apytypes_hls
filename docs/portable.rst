@@ -16,8 +16,9 @@ output reference instead of returning the value by default.
 Constant shifts copy the stored bits between types with different binary
 points. Constants use raw slices, including for values wider than 64 bits.
 
-The exporter supports unary signs, addition, subtraction, multiplication,
-division, constant shifts and casts. Use ``WRAP`` or ``SAT`` with ``TRN``, ``TRN_ZERO``,
+The exporter supports unary signs, real ``abs(x)``, addition, subtraction,
+multiplication, division, constant shifts and casts.
+Use ``WRAP`` or ``SAT`` with ``TRN``, ``TRN_ZERO``,
 ``RND``, ``RND_ZERO``, ``RND_INF``, ``RND_MIN_INF``, ``RND_CONV`` or
 ``RND_CONV_ODD`` and their equivalent :class:`~apytypes.QuantizationMode` names.
 For ``TO_POS`` or ``TO_AWAY``, Bambu falls back to portable C99; explicit
@@ -39,8 +40,9 @@ The `HLSLibs ac_float type <https://github.com/hlslibs/ac_types/blob/master/incl
 uses a signed fixed-point mantissa and signed exponent. For ``float<E,M,B>``
 with standard bias, the exporter uses ``ac_float<M+2, 2, E, Q>``. The two
 extra bits hold the sign and explicit leading bit.
-Unary signs, constants, addition, subtraction, multiplication, division
-and casts support the eight rounding modes listed above. Division widens
+Unary signs and real ``abs(x)`` are exact within the AC range. Addition,
+subtraction, multiplication, division and casts support the eight
+rounding modes listed above. Division widens
 the numerator before computing the quotient to avoid premature truncation.
 
 **Use numeric values, not raw bit patterns.** Construct AC inputs from
@@ -80,8 +82,9 @@ return type. For example, multiplying two 40-bit values produces an
 ``kernel.operations`` before export to find such products. Moving a cast
 before the multiplication can change the numerical result.
 
-The integer C backend supports constants, unary signs, addition, subtraction,
-multiplication, division, constant shifts and casts. Both ``WRAP`` and ``SAT`` support
+The integer C backend supports constants, unary signs, real ``abs(x)``, addition,
+subtraction, multiplication, division, constant shifts and casts.
+Both ``WRAP`` and ``SAT`` support
 ``TO_NEG``, ``TO_ZERO``, ``TO_POS``, ``TO_AWAY``, ``TIES_NEG``, ``TIES_POS``,
 ``TIES_ZERO``, ``TIES_AWAY``, ``TIES_EVEN``, ``TIES_ODD`` and their fixed-point
 aliases. For saturating casts that increase the fractional width, the

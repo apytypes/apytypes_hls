@@ -224,6 +224,7 @@ _SYMBOLS = (
     apytypes.ConvolutionMode,
     APyFixedAccumulatorContext,
     APyFloatAccumulatorContext,
+    abs,
     len,
     slice,
     range,
@@ -2263,6 +2264,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                     return base.format.shape
                 if node.attr == "ndim":
                     return len(base.format.shape)
+            elif node.attr == "is_zero":
+                return self.compare(node, "==", base, 0, node.value, node)
             if isinstance(base.word, ComplexFormat):
                 if is_array(base) and node.attr in ("H", "T"):
                     return self.complex_transpose(node, base, node.attr == "H")
@@ -2347,7 +2350,9 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
         opcode = {ast.USub: "neg", ast.UAdd: "pos"}.get(type(node.op))
         if not opcode:
             raise self.error(node, "unsupported unary operator")
-        value = self.visit(node.operand)
+        return self.unary(node, opcode, self.visit(node.operand))
+
+    def unary(self, node, opcode, value):
         if is_array(value):
 
             def unary(pos):
@@ -2358,11 +2363,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                     return self.emit(
                         node, "sub", (self.constant(node, zero), item), zero - zero
                     )
-                proto = ARITHMETIC[opcode](item.format.from_bits(0))
-                code = (
-                    "f" + opcode if isinstance(item.format, FloatingFormat) else opcode
-                )
-                return self.emit(node, code, (item,), proto)
+                return self.unary(node, opcode, item)
 
             return self.array_map(node, value.format.shape, unary)
         if _index(value):
@@ -2651,6 +2652,16 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
         kwargs = {kw.arg: argument(kw.value) for kw in node.keywords}
         if callee is slice:
             return slice(*args, **kwargs)
+        if callee is abs:
+            if len(args) != 1 or kwargs:
+                raise self.error(node, "expected abs(x)")
+            value = args[0]
+            if type(value) not in (int, float) and not (
+                isinstance(value, Value)
+                and isinstance(value.word, (FixedFormat, FloatFormat))
+            ):
+                raise self.error(node, "abs() requires a real value")
+            return self.unary(node, "abs", value)
         if callee is len:
             if len(args) != 1 or kwargs:
                 raise self.error(node, "expected len(array)")

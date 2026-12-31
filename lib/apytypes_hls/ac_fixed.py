@@ -3,7 +3,14 @@
 from apytypes import QuantizationMode
 
 from ._ac_common import RESERVED, raw_fixed, rounding
-from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
+from ._c_common import (
+    cpp_abs,
+    emit_block,
+    finish,
+    input_ports,
+    output_ports,
+    temporary_prefix,
+)
 from ._complex import has_complex
 from ._fixed_common import check_saturation, division_shift
 from .ir import (
@@ -127,6 +134,8 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("pos", "neg"):
             expr = ("-" if op.opcode == "neg" else "") + args[0]
+        elif op.opcode == "abs":
+            expr = cpp_abs(args[0], _type(fmt))
         elif op.opcode == "cast":
             expr = _cast(op, args[0])
         else:

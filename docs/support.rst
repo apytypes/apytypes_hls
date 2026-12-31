@@ -29,6 +29,16 @@ Scalar expressions
      - Yes
      - Yes
      - Yes
+   * - ``abs(x)``
+     - Yes
+     - No
+     - Yes
+     - No
+   * - ``x.is_zero``
+     - Yes
+     - Yes
+     - Yes
+     - Yes
    * - ``x.cast(...)`` with static format and modes
      - Yes
      - Yes
@@ -70,22 +80,26 @@ Scalar expressions
      - No
      - Yes
      - No
-   * - ``abs(x)``, ``x ** 2``, ``x // y``, ``x % y``, bitwise operations
+   * - ``x ** 2``, ``x // y``, ``x % y``, bitwise operations
      - No
      - No
      - No
      - No
-   * - ``x.to_bits()``, ``x.is_identical(y)``, ``x.is_zero``
+   * - ``x.to_bits()``, ``x.is_identical(y)``
      - No
      - No
      - No
      - No
 
-Use ``x * x`` for a square and ``x == 0`` for a zero test. A fixed-point
-shift moves the binary point without changing the stored bits. Real values
-promote to complex with a zero imaginary part in the same family. Fixed
-and floating point cannot mix in one arithmetic operation or merge at a
-branch.
+For ``APyFixed``, ``abs(x)`` adds one integer bit so the magnitude of the
+most negative value fits. For ``APyFloat``, it clears the sign bit without
+changing the format. The Boolean property ``x.is_zero`` accepts either sign
+of zero. For complex values, both components must be zero.
+
+Use ``x * x`` for a square. A fixed-point shift moves the binary point
+without changing the stored bits. Real values promote to complex with a
+zero imaginary part in the same family. Fixed and floating point cannot
+mix in one arithmetic operation or merge at a branch.
 
 **Format versus data:** ``x.exp_bits`` is known at compile time, but the
 compiler cannot read a floating-point value's ``sign``, ``exp`` or ``man``
@@ -171,9 +185,10 @@ and ``APyCFloatArray``. Shapes must be static and nonempty. See
        one inferred dimension, ``x.broadcast_to(...)``
      - ``flatten()``, ``ravel()``, ``squeeze()``, ``swapaxes()``
    * - Elementwise expressions
-     - Unary signs, ``+``, ``-``, ``*``, ``/``, casts, fixed-point shifts
-       and broadcasting
-     - Elementwise comparison masks and whole-array ``x += y``
+     - Unary signs, ``abs(x)`` on real arrays, ``+``, ``-``, ``*``, ``/``, casts,
+       fixed-point shifts and broadcasting
+     - Elementwise comparison masks (including ``x.is_zero``) and whole-array
+       ``x += y``
    * - Complex components and transpose
      - Complex arrays: ``.conj()``, ``.T``,
        ``.H``, ``.transpose()``, ``.hermitian_transpose()``

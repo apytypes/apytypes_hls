@@ -73,19 +73,9 @@ def _float_division(op, args, re, im, temp):
     zero = temp("zero")
     yield Operation("const", (), zero, loc, immediate=0)
 
-    def magnitude(x, dst):
-        neg = Value(dst.name + "_neg", dst.format)
-        return If(
-            Comparison(x, "<", zero),
-            Region((Operation("fneg", (x,), neg, loc),), (neg,)),
-            Region((), (x,)),
-            (dst,),
-            loc,
-        )
-
     abs_c, abs_d = temp("abs_c"), temp("abs_d")
-    yield magnitude(c, abs_c)
-    yield magnitude(d, abs_d)
+    yield Operation("fabs", (c,), abs_c, loc)
+    yield Operation("fabs", (d,), abs_d, loc)
     dominant = Comparison(abs_c, ">=", abs_d)
     major, minor = temp("major"), temp("minor")
     yield If(dominant, Region((), (c, d)), Region((), (d, c)), (major, minor), loc)

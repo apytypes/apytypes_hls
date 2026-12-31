@@ -213,16 +213,17 @@ An explicit `cast(quantization=...)` takes precedence. Numeric literals and
 `APyFloat.from_float` use ties-to-even. Raw constants from `APyFloat.from_bits`
 retain their bit patterns.
 
-Supported operations include unary signs, `+`, `-`, `*`, `/`, `cast` and
-the four standard-format cast helpers. Operands may have different floating
+Supported operations include unary signs, `abs(x)`, `x.is_zero`, `+`, `-`, `*`, `/`,
+`cast` and the four standard-format cast helpers. Operands may have different floating
 formats and custom biases. Direct arithmetic between `APyFloat` and
 `APyFixed` is not supported.
 
 ## Fixed-point scalars
 
 The frontend supports scalar `APyFixed` inputs, constants, local assignments,
-unary signs, addition, subtraction, multiplication, division, constant shifts
-and casts. Shifts move the binary point without changing the stored bits.
+unary signs, `abs(x)`, `x.is_zero`, addition, subtraction, multiplication,
+division, constant shifts and casts. Absolute value adds one integer bit.
+Shifts move the binary point without changing the stored bits.
 Python numeric operands are converted to the other operand's format.
 
 All hardware backends support real fixed-point division. The quotient

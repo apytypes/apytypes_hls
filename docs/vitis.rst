@@ -7,8 +7,8 @@ download both source files. Export does not invoke Vitis.
 Fixed-point operations
 ----------------------
 
-The exporter handles signed fixed-point constants, unary signs, addition,
-subtraction, multiplication, division, constant shifts and casts. A shift copies the
+The exporter handles signed fixed-point constants, unary signs, real ``abs(x)``,
+addition, subtraction, multiplication, division, constant shifts and casts. A shift copies the
 raw bit range into a differently scaled type instead of shifting the stored word.
 
 Each :class:`~apytypes.QuantizationMode` below works with both supported
@@ -61,7 +61,7 @@ accept these differences, pass ``allow_flush_to_zero=True`` to
 :meth:`~apytypes_hls.Kernel.export_cpp`. The flag does not change the
 graph or make Python replay flush subnormals.
 
-The exporter supports floating-point constants, unary signs,
+The exporter supports floating-point constants, unary signs, real ``abs(x)``,
 ``+``, ``-``, ``*``, ``/`` and casts, subject to these checks:
 
 * Each binary operation and cast must round to nearest with ties to even

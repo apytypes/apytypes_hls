@@ -178,7 +178,7 @@ def test_c_simulation(tmp_path):
                 x = (x + y + i).cast(2, 2)
             else:
                 x = (x - y).cast(2, 2)
-        return -x if x < 0 else x
+        return abs(x)
 
     def enabled(x, y, flag):
         return (flag and -1 <= x < y) or (not flag and x == y)
