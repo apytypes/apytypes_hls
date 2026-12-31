@@ -105,6 +105,39 @@ per-column offsets from every other row.
 See the [memory guide](docs/arrays.rst) and [banked FIR example](examples/arrays.py)
 for Vitis memory interfaces, partitioning and output buffers.
 
+## Complex fixed point
+
+Pass `APyCFixed` and `APyCFixedArray` samples, or describe one complex word
+with `hls.ComplexFixedFormat(int_bits, frac_bits)`. Both components have
+that format. A `cfixed<3,5>` word stores two 8-bit components, 16 bits in all.
+
+```python
+from apytypes import APyCFixedArray
+import apytypes_hls as hls
+
+
+def correlate(x, y):
+    return (x @ y.conj()).cast(4, 8)
+
+
+x = APyCFixedArray.from_float([1+0.5j, -0.25j], 3, 5)
+y = APyCFixedArray.from_float([0.5j, 1-0.5j], 3, 5)
+k = hls.compile(correlate, inputs={"x": x, "y": y})
+assert k.evaluate(x=x, y=y).is_identical(correlate(x, y))
+print(k.export_cpp("catapult"))                    # ac_complex<ac_fixed<...>>
+print(k.export_cpp("vitis", complex_layout="split"))  # x_re, x_im, y_re, y_im
+```
+
+The IR and MLIR retain complex values. Algorithmic C uses widening
+`ac_complex` operators; Vitis uses `std::complex<ap_fixed<...>>` storage
+with explicit full-width component arithmetic. Bambu and Dynamatic split
+ports, while XLS packs each word with real in the low bits.
+
+Use `k.lower_complex()` to inspect or export a real-only kernel. It uses
+four real multiplications by default. `k.lower_complex(multiplication="3m")`
+uses three wider multiplications instead. See the [complex fixed-point
+guide](docs/numerics.rst#complex-fixed-point) for supported operations and layout.
+
 ## Floating-point scalars
 
 Pass `APyFloat` samples or `hls.FloatFormat(exp_bits, man_bits, bias=None)`.

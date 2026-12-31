@@ -5,6 +5,8 @@ from itertools import product
 from math import prod
 
 from apytypes import (
+    APyCFixed,
+    APyCFixedArray,
     APyFixed,
     APyFixedArray,
     APyFloat,
@@ -34,8 +36,10 @@ from xdsl.utils.exceptions import VerifyException
 from .ir import (
     ARITHMETIC,
     COMPARISONS,
+    COMPLEX_OPS,
     INDEX_ARITHMETIC,
     ArrayFormat,
+    ComplexFixedFormat,
     FixedFormat,
     FloatFormat,
     IndexFormat,
@@ -45,6 +49,7 @@ from .ir import (
 
 SCALAR_OPS = (
     *ARITHMETIC,
+    *COMPLEX_OPS,
     *("f" + op for op in ("add", "sub", "mul", "div", "neg", "pos")),
     *INDEX_ARITHMETIC,
     "const",
@@ -87,6 +92,14 @@ class FixedType(_FormatType, Data[FixedFormat]):
 
 
 @irdl_attr_definition
+class ComplexFixedType(_FormatType, Data[ComplexFixedFormat]):
+    """Signed complex word with a shared component format."""
+
+    name = "apy.cfixed"
+    format_class = ComplexFixedFormat
+
+
+@irdl_attr_definition
 class FloatType(_FormatType, Data[FloatFormat]):
     """An :class:`~apytypes.APyFloat` word with a :class:`~apytypes_hls.FloatFormat` layout."""
 
@@ -115,7 +128,11 @@ class ArrayType(_FormatType, Data[ArrayFormat]):
                 printer.print_string(f"{n}, ")
             word = self.data.element
             printer.print_attribute(
-                FixedType(word) if isinstance(word, FixedFormat) else FloatType(word)
+                {
+                    FixedFormat: FixedType,
+                    ComplexFixedFormat: ComplexFixedType,
+                    FloatFormat: FloatType,
+                }[type(word)](word)
             )
 
     @classmethod
@@ -126,7 +143,7 @@ class ArrayType(_FormatType, Data[ArrayFormat]):
                 shape.append(n)
                 parser.parse_punctuation(",")
             word = parser.parse_type()
-            if not isinstance(word, (FixedType, FloatType)):
+            if not isinstance(word, (FixedType, ComplexFixedType, FloatType)):
                 parser.raise_error("expected a fixed or floating-point memory word")
         try:
             return ArrayFormat(word.data, tuple(shape))
@@ -167,12 +184,23 @@ def _verify_scalar(op):
             and not fmt.data.lower <= value.value.data <= fmt.data.upper
         ):
             raise VerifyException("index constant outside its bounds")
+    if code in COMPLEX_OPS:
+        operands = [v.type.data.from_bits(0) for v in op.operands]
+        if code == "complex" and op.operands[0].type != op.operands[1].type:
+            raise VerifyException("complex components must have identical formats")
+        if scalar_format(COMPLEX_OPS[code](*operands)) != fmt.data:
+            raise VerifyException("incorrect complex result format")
+    if code in ARITHMETIC or code == "cast":
+        if any(type(ty) is not type(fmt) for ty in op.operand_types):
+            raise VerifyException(
+                "fixed-point operands and result must have the same numeric family"
+            )
     if code in ARITHMETIC:
         # Fixed arithmetic has a prescribed, full-precision result before casts.
         args = [v.type.data.from_bits(1) for v in op.operands]
         if "amount" in attrs:
             args.append(attrs["amount"].value.data)
-        if FixedFormat.of(ARITHMETIC[code](*args)) != fmt.data:
+        if scalar_format(ARITHMETIC[code](*args)) != fmt.data:
             raise VerifyException("incorrect fixed-point arithmetic result format")
     elif code in ("fadd", "fsub", "fmul", "fdiv"):
         lhs, rhs = (v.type.data.from_bits(0) for v in op.operands)
@@ -211,8 +239,8 @@ def _verify_memory(op):
 
 def _operation(code):
     """Build IRDL definitions from the same opcode families as the emitter."""
-    word = FixedType | FloatType
-    scalar = word | BoundedIndexType
+    word = FixedType | ComplexFixedType | FloatType
+    scalar = FixedType | FloatType | BoundedIndexType
     fields = {"name": "apy." + code}
     args = ()
     result = None
@@ -246,12 +274,18 @@ def _operation(code):
         elif code == "not":
             args, result = (builtin.i1,), builtin.i1
         elif code == "from_index":
-            args, result = (BoundedIndexType,), word
+            args, result = (BoundedIndexType,), FixedType | FloatType
+        elif code in ("real", "imag"):
+            args, result = (ComplexFixedType,), FixedType
+        elif code == "complex":
+            args, result = (FixedType, FixedType), ComplexFixedType
+        elif code == "conj":
+            args, result = (ComplexFixedType,), ComplexFixedType
         elif code in INDEX_ARITHMETIC or code == "icast":
             result = BoundedIndexType
             args = (result,) * (1 if code == "icast" else 2)
         else:
-            result = FloatType if code.startswith("f") else FixedType
+            result = FloatType if code.startswith("f") else FixedType | ComplexFixedType
             unary = code.removeprefix("f") in ("cast", "neg", "pos", "shl", "shr")
             args = (result,) * (1 if unary else 2)
             if code in ("shl", "shr"):
@@ -271,7 +305,7 @@ OPERATIONS = {code: _operation(code) for code in (*SCALAR_OPS, *MEMORY_OPS)}
 APy = Dialect(
     "apy",
     list(OPERATIONS.values()),
-    [FixedType, FloatType, BoundedIndexType, ArrayType],
+    [FixedType, ComplexFixedType, FloatType, BoundedIndexType, ArrayType],
 )
 
 
@@ -289,6 +323,8 @@ def _evaluate(self, interpreter, op, args):
     """Execute one parsed operation; xDSL handles SSA bindings and control flow."""
     code = op.name.removeprefix("apy.")
     attrs = op.attributes
+    if code in COMPLEX_OPS:
+        return (COMPLEX_OPS[code](*args),)
     if code == "store":
         args[0][args[1:-1]] = args[-1]
         return ()
@@ -361,7 +397,7 @@ def _check_arguments(function, args):
             valid = type(arg) is int and ty.data.lower <= arg <= ty.data.upper
         elif isinstance(ty, ArrayType):
             valid = (
-                isinstance(arg, (APyFixedArray, APyFloatArray))
+                isinstance(arg, (APyFixedArray, APyCFixedArray, APyFloatArray))
                 and ArrayFormat.of(arg) == ty.data
             )
             if any(use.operation.name == "apy.store" for use in port.uses) and any(
@@ -370,7 +406,8 @@ def _check_arguments(function, args):
                 raise ValueError("writable memory cannot alias another port")
         else:
             valid = (
-                isinstance(arg, (APyFixed, APyFloat)) and scalar_format(arg) == ty.data
+                isinstance(arg, (APyFixed, APyCFixed, APyFloat))
+                and scalar_format(arg) == ty.data
             )
         if not valid:
             raise ValueError(f"argument {i} must have format {ty}")

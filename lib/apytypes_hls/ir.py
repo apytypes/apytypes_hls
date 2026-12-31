@@ -11,6 +11,8 @@ from math import prod
 from typing import TextIO
 
 from apytypes import (
+    APyCFixed,
+    APyCFixedArray,
     APyFixed,
     APyFixedArray,
     APyFloat,
@@ -138,6 +140,58 @@ class FixedFormat:
 
 
 @dataclass(frozen=True)
+class ComplexFixedFormat:
+    """Signed complex fixed point with identical real and imaginary formats.
+
+    Integer and fractional widths describe one component. The storage
+    width counts both components, with real in the low bits of a packed word.
+    """
+
+    int_bits: int
+    frac_bits: int
+
+    def __post_init__(self):
+        FixedFormat(self.int_bits, self.frac_bits)
+
+    @classmethod
+    def of(cls, value: APyCFixed) -> ComplexFixedFormat:
+        """Read the component widths without inspecting sample bits."""
+        return cls(value.int_bits, value.frac_bits)
+
+    @property
+    def component(self) -> FixedFormat:
+        """Format of either real-valued component."""
+        return FixedFormat(self.int_bits, self.frac_bits)
+
+    @property
+    def bits(self) -> int:
+        """Total storage width of a complex word."""
+        return 2 * self.component.bits
+
+    def from_bits(self, raw: int | tuple[int, int]) -> APyCFixed:
+        """Decode a packed word or a (real, imaginary) bit-pattern pair."""
+        if isinstance(raw, int):
+            width = self.component.bits
+            raw = (raw & ((1 << width) - 1), raw >> width)
+        return APyCFixed(raw, self.int_bits, self.frac_bits)
+
+    def from_float(self, number: int | float | complex) -> APyCFixed:
+        """Convert a numeric value using APyTypes component rounding."""
+        return APyCFixed.from_float(number, self.int_bits, self.frac_bits)
+
+    def __str__(self):
+        return f"cfixed<{self.int_bits},{self.frac_bits}>"
+
+
+def raw_bits(value):
+    """IR constants use a single unsigned integer even for complex words."""
+    raw = value.to_bits()
+    if isinstance(value, APyCFixed):
+        return raw[0] | (raw[1] << value.bits)
+    return raw
+
+
+@dataclass(frozen=True)
 class FloatFormat:
     """Describe the format of an :class:`~apytypes.APyFloat` with one sign bit.
 
@@ -259,7 +313,7 @@ class IndexFormat:
         return f"index<{self.lower},{self.upper}>"
 
 
-Array = APyFixedArray | APyFloatArray
+Array = APyFixedArray | APyCFixedArray | APyFloatArray
 
 
 @dataclass(frozen=True)
@@ -268,17 +322,17 @@ class ArrayFormat:
 
     Parameters
     ----------
-    element : :class:`~apytypes_hls.FixedFormat` or :class:`~apytypes_hls.FloatFormat`
+    element : FixedFormat, ComplexFixedFormat or FloatFormat
         Format of one word.
     shape : int or tuple of int
         Positive extents in Python indexing order. An integer denotes a vector.
     """
 
-    element: FixedFormat | FloatFormat
+    element: FixedFormat | ComplexFixedFormat | FloatFormat
     shape: tuple[int, ...] | int
 
     def __post_init__(self):
-        if not isinstance(self.element, (FixedFormat, FloatFormat)):
+        if not isinstance(self.element, (FixedFormat, ComplexFixedFormat, FloatFormat)):
             raise TypeError("expected a fixed or floating-point element format")
         if type(self.shape) is int:
             object.__setattr__(self, "shape", (self.shape,))
@@ -294,6 +348,8 @@ class ArrayFormat:
         """Read the shape and element format without inspecting sample data."""
         if isinstance(value, APyFixedArray):
             element = FixedFormat(value.int_bits, value.frac_bits)
+        elif isinstance(value, APyCFixedArray):
+            element = ComplexFixedFormat(value.int_bits, value.frac_bits)
         elif isinstance(value, APyFloatArray):
             element = FloatFormat(value.exp_bits, value.man_bits, value.bias)
         else:
@@ -310,14 +366,23 @@ class ArrayFormat:
         f = self.element
         if isinstance(f, FixedFormat):
             return APyFixedArray.zeros(self.shape, f.int_bits, f.frac_bits)
+        if isinstance(f, ComplexFixedFormat):
+            return APyCFixedArray.zeros(self.shape, f.int_bits, f.frac_bits)
         return APyFloatArray.zeros(self.shape, f.exp_bits, f.man_bits, f.bias)
 
     def __str__(self):
         return str(self.element) + "".join(f"[{n}]" for n in self.shape)
 
 
-Scalar = APyFixed | APyFloat | bool | int
-Format = FixedFormat | FloatFormat | BoolFormat | IndexFormat | ArrayFormat
+Scalar = APyFixed | APyCFixed | APyFloat | bool | int
+Format = (
+    FixedFormat
+    | ComplexFixedFormat
+    | FloatFormat
+    | BoolFormat
+    | IndexFormat
+    | ArrayFormat
+)
 
 
 def scalar_format(value: Scalar) -> Format:
@@ -327,6 +392,8 @@ def scalar_format(value: Scalar) -> Format:
         return IndexFormat(value, value)
     if isinstance(value, APyFloat):
         return FloatFormat.of(value)
+    if isinstance(value, APyCFixed):
+        return ComplexFixedFormat.of(value)
     return FixedFormat.of(value)
 
 
@@ -340,7 +407,8 @@ class Value:
     name : str
         Unique identifier within the kernel.
     format : scalar or array format
-        A :class:`~apytypes_hls.FixedFormat`, :class:`~apytypes_hls.FloatFormat`,
+        A :class:`~apytypes_hls.FixedFormat`, :class:`~apytypes_hls.ComplexFixedFormat`,
+        :class:`~apytypes_hls.FloatFormat`,
         :class:`~apytypes_hls.BoolFormat`, :class:`~apytypes_hls.IndexFormat`
         or :class:`~apytypes_hls.ArrayFormat`.
     """
@@ -358,6 +426,15 @@ class Value:
     def __str__(self) -> str:
         return f"%{self.name}"
 
+
+COMPLEX_OPS = {
+    "real": operator.attrgetter("real"),
+    "imag": operator.attrgetter("imag"),
+    "conj": operator.methodcaller("conj"),
+    "complex": lambda re, im: APyCFixed(
+        (re.to_bits(), im.to_bits()), re.int_bits, re.frac_bits
+    ),
+}
 
 ARITHMETIC = {
     "add": operator.add,
@@ -450,6 +527,8 @@ class Operation:
             Result in the inferred format.
         """
         fmt = self.result.format
+        if self.opcode in COMPLEX_OPS:
+            return COMPLEX_OPS[self.opcode](*args)
         if self.opcode == "load":
             return args[0][args[1:]]
         if self.opcode in ("zeros", "alloc"):
@@ -836,7 +915,8 @@ class Kernel:
         ----------
         **inputs : scalar or array
             Runtime values keyed by port name. Stores update the supplied
-            :class:`~apytypes.APyFixedArray` or :class:`~apytypes.APyFloatArray`
+            :class:`~apytypes.APyFixedArray`, :class:`~apytypes.APyCFixedArray`
+            or :class:`~apytypes.APyFloatArray`
             in place. Writable ports must not alias other ports.
 
         Returns
@@ -857,7 +937,7 @@ class Kernel:
             x = inputs[v.name]
             if isinstance(v.format, ArrayFormat):
                 if (
-                    not isinstance(x, (APyFixedArray, APyFloatArray))
+                    not isinstance(x, (APyFixedArray, APyCFixedArray, APyFloatArray))
                     or ArrayFormat.of(x) != v.format
                 ):
                     raise ValueError(f"{v.name} must have format {v.format}")
@@ -871,7 +951,7 @@ class Kernel:
                 if type(x) is not int or not v.format.lower <= x <= v.format.upper:
                     raise ValueError(f"{v.name} must be an integer in {v.format}")
             elif (
-                not isinstance(x, (APyFixed, APyFloat, bool))
+                not isinstance(x, (APyFixed, APyCFixed, APyFloat, bool))
                 or scalar_format(x) != v.format
             ):
                 raise ValueError(f"{v.name} must have format {v.format}")
@@ -881,8 +961,33 @@ class Kernel:
             return None
         return _map_tuple(self.output, values.__getitem__)
 
+    def lower_complex(self, *, multiplication: str = "4m") -> Kernel:
+        """Expand complex words into real/imaginary ports and real arithmetic.
+
+        Parameters
+        ----------
+        multiplication : {"4m", "3m"}
+            Use four real products or trade one product for wider inputs
+            and three pre-additions. Both retain full fixed-point precision.
+
+        Returns
+        -------
+        Kernel
+            Independent IR with paired inputs and tuple results in real,
+            imaginary order. Each complex array becomes two real arrays.
+        """
+        from ._complex import lower_complex
+
+        if multiplication not in ("3m", "4m"):
+            raise ValueError("multiplication must be 3m or 4m")
+        return lower_complex(self, split=True, multiplication=multiplication)
+
     def export_cpp(
-        self, target: str | None = None, *, allow_flush_to_zero: bool = False
+        self,
+        target: str | None = None,
+        *,
+        allow_flush_to_zero: bool = False,
+        complex_layout: str = "auto",
     ) -> str:
         """Generate C++ source without invoking a synthesis tool.
 
@@ -897,6 +1002,10 @@ class Kernel:
         allow_flush_to_zero : bool, optional
             Allow Vitis ap_float to flush subnormals. Does not change replay
             or relax rounding checks.
+        complex_layout : {"auto", "native", "split"}
+            Use native complex words for Algorithmic C, Catapult and Vitis
+            or split each complex port into real and imaginary components.
+            Bambu and Dynamatic use split ports in auto mode.
 
         Returns
         -------
@@ -921,7 +1030,7 @@ class Kernel:
         """
         from ._export import emit_cpp
 
-        return emit_cpp(self, target, allow_flush_to_zero)
+        return emit_cpp(self, target, allow_flush_to_zero, complex_layout)
 
     def export_c(self, target: str, *, force_c99: bool = False) -> str:
         """Generate C source for Bambu or Dynamatic.
@@ -995,7 +1104,9 @@ class Kernel:
             two's-complement bits; Boolean ports carry one bit. Branches
             become selects and bounded loops are fully expanded.
             Tuple results concatenate :attr:`outputs` most significant first.
-            Array word zero occupies the low bits. Written inputs not already
+            Complex words have the real component in the low bits and imaginary
+            component in the high bits. Array word zero occupies the low bits.
+            Written inputs not already
             returned are appended to the result in parameter order.
             Reserved names (including the output port ``out``) receive
             trailing underscores to keep the generated names distinct.

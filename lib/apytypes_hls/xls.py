@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from ._complex import lower_complex
 from ._fixed_common import check_saturation, integer_rounding
 from .ir import (
     BoolFormat,
@@ -247,6 +248,10 @@ class _Emitter:
         if code == "const":
             return self.literal(fmt.bits, op.immediate)
         x = self.values[op.operands[0]]
+        if code in ("real", "imag"):
+            return self.slice(x, fmt.bits if code == "imag" else 0, fmt.bits)
+        if code == "complex":
+            return self.node(fmt.bits, f"concat({self.values[op.operands[1]]}, {x})")
         if code in ("pos", "shl", "shr", "from_index"):
             # Shifts and exact index conversions only change the binary point.
             return x
@@ -339,6 +344,7 @@ class _Emitter:
 
 def emit_ir(kernel: Kernel) -> str:
     """Emit one combinational XLS function with raw, exact-width ports."""
+    kernel = lower_complex(kernel, split=False)
     name = _identifier(kernel.name, set())
     if kernel.memory_directives:
         raise CompileError("explicit memory directives require Vitis")

@@ -3,7 +3,13 @@
 from itertools import product
 
 import pytest
-from apytypes import APyFixed, APyFixedArray, APyFloatArray, QuantizationMode
+from apytypes import (
+    APyCFixedArray,
+    APyFixed,
+    APyFixedArray,
+    APyFloatArray,
+    QuantizationMode,
+)
 from test_portable import _xls_vectors, filter_kernel
 from xdsl.dialects import scf
 from xdsl.utils.exceptions import VerifyException
@@ -119,6 +125,11 @@ def _unpack(fmt, raw):
         word = fmt.element
         mask = (1 << word.bits) - 1
         data = [(raw >> i) & mask for i in range(0, fmt.bits, word.bits)]
+        if isinstance(word, hls.ComplexFixedFormat):
+            pairs = [word.from_bits(n).to_bits() for n in data]
+            return APyCFixedArray(pairs, word.int_bits, word.frac_bits).reshape(
+                fmt.shape
+            )
         return APyFixedArray(data, word.int_bits, word.frac_bits).reshape(fmt.shape)
     return fmt.from_bits(raw)
 
@@ -126,9 +137,12 @@ def _unpack(fmt, raw):
 def _pack(fmt, value):
     if isinstance(fmt, hls.ArrayFormat):
         return sum(
-            n << (i * fmt.element.bits)
-            for i, n in enumerate(value.reshape(-1).to_bits())
+            _pack(fmt.element, n) << (i * fmt.element.bits)
+            for i, n in enumerate(value.reshape(-1))
         )
+    if isinstance(fmt, hls.ComplexFixedFormat):
+        re, im = value.to_bits()
+        return re | (im << fmt.component.bits)
     if isinstance(fmt, hls.FixedFormat):
         return value.to_bits()
     return int(value) & ((1 << fmt.bits) - 1)

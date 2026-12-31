@@ -4,10 +4,12 @@ from apytypes import QuantizationMode
 
 from ._ac_common import RESERVED, raw_fixed, rounding
 from ._c_common import emit_block, finish, input_ports, output_ports, temporary_prefix
+from ._complex import has_complex
 from ._fixed_common import check_saturation
 from .ir import (
     BoolFormat,
     CompileError,
+    ComplexFixedFormat,
     FixedFormat,
     FloatFormat,
     IndexFormat,
@@ -28,7 +30,11 @@ def needs_c99(kernel: Kernel) -> bool:
     )
 
 
-def _type(fmt: FixedFormat | BoolFormat | IndexFormat, *modes: str) -> str:
+def _type(
+    fmt: FixedFormat | ComplexFixedFormat | BoolFormat | IndexFormat, *modes: str
+) -> str:
+    if isinstance(fmt, ComplexFixedFormat):
+        return f"ac_complex<{_type(fmt.component)}>"
     if isinstance(fmt, IndexFormat):
         return "long long"
     if isinstance(fmt, BoolFormat):
@@ -48,7 +54,10 @@ def _cast(op: Operation, arg: str) -> str:
 
 def emit_cpp(kernel: Kernel, target: str) -> str:
     """Emit a typed function, preserving the binary point of every result."""
-    prefix = temporary_prefix(kernel, reserved=RESERVED)
+    complex_words = has_complex(kernel)
+    prefix = temporary_prefix(
+        kernel, reserved=RESERVED | ({"ac_complex"} if complex_words else set())
+    )
     uses_fixed = any(isinstance(v.word, FixedFormat) for v in kernel.inputs)
     for op in kernel.scalar_operations():
         uses_fixed |= isinstance(op.result.word, FixedFormat)
@@ -60,6 +69,8 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
         raise CompileError("ac_fixed cannot export floating-point ports")
 
     lines = ["#include <ac_fixed.h>", ""] if uses_fixed else []
+    if complex_words:
+        lines = ["#include <ac_fixed.h>", "#include <ac_complex.h>", ""]
     params = input_ports(kernel, lambda v: _type(v.word))
     result_type, destinations = output_ports(
         kernel,
@@ -90,7 +101,12 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                 [f"{decl};", f"    {name}.set_slc(0, {args[0]}.slc<{fmt.bits}>(0));"]
             )
             return
-        if op.opcode == "from_index":
+        if op.opcode == "complex":
+            expr = f"{_type(fmt)}({args[0]}, {args[1]})"
+        elif op.opcode in ("real", "imag", "conj"):
+            method = {"real": "r", "imag": "i", "conj": "conj"}[op.opcode]
+            expr = f"{args[0]}.{method}()"
+        elif op.opcode == "from_index":
             expr = f"{_type(fmt)}({args[0]})"
         elif op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"

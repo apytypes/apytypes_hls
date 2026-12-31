@@ -8,6 +8,7 @@ from itertools import product
 
 import pytest
 from apytypes import (
+    APyCFixedArray,
     APyFixed,
     APyFixedArray,
     APyFixedCastContext,
@@ -440,6 +441,7 @@ def _xls_testbench(kernel, cases):
 def _xls_vectors():
     yield filter_kernel(), [((40, 8, 8), 28)]
     yield _xls_array_vectors()
+    yield _xls_complex_vectors()
     yield from _vectors()
 
     def signed_count(n):
@@ -464,6 +466,30 @@ def _xls_vectors():
             for x, y in product(_edges(fmt), repeat=2)
         ],
     )
+
+
+def _xls_complex_vectors():
+    def correlate(x, y):
+        x[0] = (x[0] + 0.5j).cast(2, 1)
+        return x, (x @ y.conj()).cast(3, 2, Q.TIES_EVEN, OverflowMode.SAT)
+
+    def pack(z):
+        re, im = z.to_bits()
+        return re | (im << z.bits)
+
+    def memory(x):
+        return sum(pack(z) << (6 * i) for i, z in enumerate(x))
+
+    fmt = hls.ArrayFormat(hls.ComplexFixedFormat(2, 1), 3)
+    kernel = hls.compile(correlate, inputs={"x": fmt, "y": fmt})
+    cases = []
+    for i in range(8):
+        x = APyCFixedArray([(i, 3), (4, 7), (0, i)], 2, 1)
+        y = APyCFixedArray([(7, i), (2, 1), (i, 4)], 2, 1)
+        inputs = memory(x), memory(y)
+        words, result = correlate(x, y)
+        cases.append((inputs, (memory(words) << 10) | pack(result)))
+    return kernel, cases
 
 
 def _xls_array_vectors():

@@ -5,7 +5,7 @@ What the compiler accepts
 -------------------------
 
 Write a function with named scalar or :doc:`array <arrays>` inputs. Return an
-:class:`~apytypes.APyFixed`, :class:`~apytypes.APyFloat`, Boolean, integer
+:class:`~apytypes.APyFixed`, :class:`~apytypes.APyCFixed`, :class:`~apytypes.APyFloat`, Boolean, integer,
 array, or a nonempty tuple of such results. A kernel that writes an array
 port can also omit the return statement.
 Local assignments, unary signs, ``+``, ``-``,
@@ -20,6 +20,53 @@ whereas a shift by another scalar input depends on runtime data.
 Stochastic rounding is not supported.
 A :class:`~apytypes_hls.CompileError` identifies the
 offending source location when available.
+
+Complex fixed point
+-------------------
+
+Use :class:`~apytypes_hls.ComplexFixedFormat` for one complex word and
+``hls.ArrayFormat(hls.ComplexFixedFormat(3, 5), 32)`` for a 32-word vector.
+The widths specify one component, as in :class:`~apytypes.APyCFixed`.
+Inside the kernel, ``x.bits`` is the component width (8 here). The format's
+``bits`` property counts total storage (16 per word).
+
+Use ``.real``, ``.imag``, ``.conj()``, shifts, casts, addition, subtraction and
+multiplication. Real fixed-point scalars promote with zero imaginary part.
+Complex scalars support equality and inequality, not ordering. Conjugation
+widens both components to accommodate negating the most negative imaginary
+value. Array negation widens too. In APyTypes 0.5.1 scalar negation keeps
+the original width but can retain an extra internal bit for the minimum
+value. Lowering preserves that bit in arithmetic expressions. Ports, array
+stores and control-flow boundaries carry only the declared width. Widen
+before negating if the positive magnitude must survive those boundaries.
+Division is available for replay and high-level MLIR, not hardware export.
+Complex floating point is not supported.
+
+Complex arrays support indexing, slices, broadcasting, stores, sums, matrix
+products and convolution. Use ``x.T`` for transpose and ``x.H`` for conjugate
+transpose. The dot product ``x @ y`` does not implicitly conjugate either
+operand. The :doc:`fixed accumulator rules <arrays>` apply to each component.
+
+Choose the port representation when exporting:
+
+* ``export_cpp(complex_layout="auto")`` uses native complex storage for
+  Algorithmic C, Catapult and Vitis. Use ``"native"`` to require this layout
+  or ``"split"`` for separate real and imaginary ports. Vitis partition and
+  interface directives follow both split memories.
+* Bambu and Dynamatic use split ports. A complex input ``x`` becomes
+  ``x_re``, ``x_im`` in that order. Complex results become pairs of output
+  parameters. Inspect ``k.lower_complex().inputs`` for the names if a suffix
+  collides with another parameter.
+* XLS packs the real component in the low bits of each word, the imaginary
+  component in the high bits and array element zero in the low word.
+  :doc:`MLIR <mlir>` retains the complex type.
+
+:meth:`~apytypes_hls.Kernel.lower_complex` returns a real-only kernel with
+split ports. Pass the original samples' real and imaginary components
+separately to replay it. Its default four-product implementation and the
+optional ``multiplication="3m"`` implementation preserve the same result
+format. The three-product version uses wider intermediates, which can
+exceed a target's word limit even when the four-product version fits.
 
 Calling Python helpers
 ----------------------

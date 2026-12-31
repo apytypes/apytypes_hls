@@ -50,6 +50,12 @@ Representation
   Constants carry raw bits in an integer attribute of the exact width;
   a negative printed integer denotes its two's-complement bit pattern.
   Casts and rounded operations carry the recorded numerical policies.
+* ``!apy.cfixed<I, F>`` describes two signed fixed-point components. Constants
+  pack the real component into the low bits. The typed arithmetic operations
+  preserve complex words; ``apy.real``, ``apy.imag``, ``apy.complex`` and
+  ``apy.conj`` project, construct and conjugate them. The interpreter accepts
+  complex fixed-point scalars and arrays directly. To emit real-only MLIR,
+  use ``k.lower_complex().export_mlir()``.
 * ``!apy.index<L, U>`` is a signed integer with inclusive bounds. Logical
   values use ``i1``. An ``apy.induction`` operation maps a zero-based loop
   counter to the original start and stride, including descending ranges.

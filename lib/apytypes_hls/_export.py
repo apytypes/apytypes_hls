@@ -1,8 +1,9 @@
 """Choose the source language, numeric implementation and matching launcher."""
 
 from . import ac_fixed, ac_float, portable, vitis
+from ._complex import has_complex, lower_complex
 from .float_c import emit_float
-from .ir import FloatFormat, Kernel
+from .ir import CompileError, FloatFormat, Kernel
 
 
 def _float_format(kernel: Kernel) -> FloatFormat | None:
@@ -16,18 +17,34 @@ def _float_format(kernel: Kernel) -> FloatFormat | None:
     return None
 
 
-def emit_cpp(kernel: Kernel, target: str | None, allow_flush_to_zero: bool) -> str:
+def emit_cpp(
+    kernel: Kernel,
+    target: str | None,
+    allow_flush_to_zero: bool,
+    complex_layout: str = "auto",
+) -> str:
     if not isinstance(allow_flush_to_zero, bool):
         raise TypeError("allow_flush_to_zero must be a bool")
     floating = _float_format(kernel) is not None
     if target is None:
         target = "vitis" if floating else "ac_fixed"
+    if complex_layout not in ("auto", "native", "split"):
+        raise ValueError("complex_layout must be auto, native or split")
+    if complex_layout == "native" and target not in ("ac_fixed", "catapult", "vitis"):
+        raise ValueError(f"{target} does not support native complex ports")
+    if complex_layout == "split":
+        kernel = kernel.lower_complex()
     if target == "vitis":
+        kernel = lower_complex(kernel, split=False)
         return vitis.emit_cpp(kernel, allow_flush_to_zero=allow_flush_to_zero)
     if target == "ac_float" or (target == "catapult" and floating):
+        if has_complex(kernel):
+            raise CompileError("ac_float cannot export complex fixed-point operations")
         return ac_float.emit_cpp(kernel, target)
     if target in ("ac_fixed", "catapult"):
-        return ac_fixed.emit_cpp(kernel, target)
+        return ac_fixed.emit_cpp(
+            lower_complex(kernel, split=False, native_arithmetic=True), target
+        )
     if target not in ("bambu", "dynamatic"):
         raise ValueError(f"unsupported C++ target: {target}")
     return _source(kernel, target, False)[0]
@@ -39,6 +56,7 @@ def _source(kernel: Kernel, target: str, force_c99: bool) -> tuple[str, str, str
         raise TypeError("force_c99 must be a bool")
     if target not in ("bambu", "dynamatic"):
         raise ValueError(f"unsupported C target: {target}")
+    kernel = kernel.lower_complex()
     filename = f"{kernel.name}.c"
     fmt = _float_format(kernel)
     if fmt is not None:

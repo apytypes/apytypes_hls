@@ -24,6 +24,7 @@ from .ir import (
     CheckBound,
     Comparison,
     CompileError,
+    ComplexFixedFormat,
     FixedFormat,
     FloatFormat,
     For,
@@ -33,7 +34,14 @@ from .ir import (
     Store,
     Value,
 )
-from .mlir import OPERATIONS, ArrayType, BoundedIndexType, FixedType, FloatType
+from .mlir import (
+    OPERATIONS,
+    ArrayType,
+    BoundedIndexType,
+    ComplexFixedType,
+    FixedType,
+    FloatType,
+)
 
 
 def _type(fmt):
@@ -41,6 +49,7 @@ def _type(fmt):
         return i1
     return {
         FixedFormat: FixedType,
+        ComplexFixedFormat: ComplexFixedType,
         FloatFormat: FloatType,
         IndexFormat: BoundedIndexType,
         ArrayFormat: ArrayType,

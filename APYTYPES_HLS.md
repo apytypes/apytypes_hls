@@ -435,7 +435,7 @@ ap_fixed<8, 3> filter_step(
 |--------------------|--------------------------------|
 | Real fixed-point Q(I,F) | `ap_fixed<I+F,I>` |
 | Fixed-point array | Statically shaped array of element types |
-| Complex fixed point | Pair of real fixed-point components |
+| Complex fixed point | `std::complex<ap_fixed<I+F,I>>` or separate real and imaginary ports |
 | `QuantizationMode.TRN` | `AP_TRN` |
 | `QuantizationMode.TRN_ZERO` | `AP_TRN_ZERO` |
 | `OverflowMode.WRAP` | `AP_WRAP` |
@@ -452,6 +452,32 @@ fixed-point left shift by a constant moves the binary point: it increases
 reinterpret the same wires. An integer left shift in a fixed-width register
 would instead discard high bits. Check division, literals, implicit casts,
 nonstandard formats and each rounding mode independently for every backend.
+
+### Complex fixed-point lowering
+
+The frontend keeps `APyCFixed` values and `APyCFixedArray` elements as
+`cfixed<I,F>`. Each component has `I+F` bits. For operands with formats
+`cfixed<Ia,Fa>` and `cfixed<Ib,Fb>`, the product has component format
+`fixed<Ia+Ib+1,Fa+Fb>`: one extra integer bit covers the sum or difference
+of two real products. A cast acts on both components independently.
+
+The [complex lowering pass](lib/apytypes_hls/_complex.py) preserves that
+contract across scalar operations, loop feedback, branches and memories.
+Algorithmic C and Catapult use widening `ac_complex` operations. Vitis keeps
+complex storage but uses explicitly sized real products instead of relying
+on the return type of `std::complex` multiplication. Bambu and Dynamatic
+get split component ports. XLS keeps each word packed, real component
+first from the least significant end. MLIR retains `!apy.cfixed<I,F>`.
+
+For `(a + jb)(c + jd)`, the default split implementation computes
+`(ac - bd, ad + bc)`. With `kernel.lower_complex(multiplication="3m")`,
+compute `p = a(c+d)`, `q = (a+b)d`, `r = (b-a)c` and return
+`(p-q, p+r)`. Each pre-addition grows by one bit. The last carry bit
+is redundant because both results equal the full-precision four-product
+expressions. Fewer real multiplications do not guarantee fewer DSP blocks.
+The [complex tests](tests/test_complex_fixed.py) exhaust all pairs of
+three-bit components for both decompositions. This identity does not
+justify reassociating rounded floating-point operations.
 
 ### Floating-point C++ operators
 

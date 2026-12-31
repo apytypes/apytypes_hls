@@ -42,3 +42,4 @@ jobs:
           python -m pytest -v tests/test_vitis.py::test_c_simulation
           tests/test_ac_fixed.py::test_c_simulation tests/test_ac_float.py::test_c_simulation
           tests/test_arrays.py::test_cpp_memory
+          tests/test_complex_fixed.py::test_complex_simulation

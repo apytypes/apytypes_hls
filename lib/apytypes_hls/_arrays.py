@@ -7,6 +7,7 @@ from math import prod
 
 import apytypes
 from apytypes import (
+    APyCFixedArray,
     APyFixed,
     APyFixedAccumulatorContext,
     APyFixedArray,
@@ -19,6 +20,7 @@ from apytypes import (
 from .ir import (
     ArrayFormat,
     CompileError,
+    ComplexFixedFormat,
     FixedFormat,
     FloatFormat,
     For,
@@ -29,15 +31,21 @@ from .ir import (
     Value,
     _leaves,
     float_binary,
+    raw_bits,
+    scalar_format,
 )
 
-ARRAY_TYPES = (APyFixedArray, APyFloatArray)
+ARRAY_TYPES = (APyFixedArray, APyCFixedArray, APyFloatArray)
 ARRAY_CONSTRUCTORS = (
     apytypes.zeros,
     apytypes.ones,
     apytypes.zeros_like,
     apytypes.ones_like,
     *ARRAY_TYPES,
+    APyCFixedArray.from_float,
+    APyCFixedArray.from_complex,
+    APyCFixedArray.zeros,
+    APyCFixedArray.ones,
     APyFixedArray.from_float,
     APyFloatArray.from_float,
     APyFloatArray.from_bits,
@@ -147,6 +155,8 @@ class ArrayLowering:
         if any(isinstance(v, Value) for v in _leaves((*args, *kwargs.values()))):
             raise self.error(node, "array constructors require static arguments")
         if callee in (
+            APyCFixedArray.zeros,
+            APyCFixedArray.ones,
             APyFixedArray.zeros,
             APyFloatArray.zeros,
             apytypes.zeros,
@@ -166,7 +176,7 @@ class ArrayLowering:
 
     def filled(self, node, shape, prototype):
         fmt = ArrayFormat(ArrayFormat.of(prototype).element, shape)
-        if prototype[0].to_bits() == 0:
+        if raw_bits(prototype[0]) == 0:
             return self.allocate(node, fmt)
         word = self.constant(node, prototype[0])
         return self.array_map(node, fmt.shape, lambda pos: word)
@@ -334,6 +344,13 @@ class ArrayLowering:
             node, shape, lambda p: self.broadcast_item(node, memory, p)
         )
 
+    def complex_transpose(self, node, memory, conjugate):
+        def item(pos):
+            value = self.load(node, memory, pos[::-1])
+            return self.complex_part(node, value, "conj") if conjugate else value
+
+        return self.array_map(node, memory.format.shape[::-1], item)
+
     def reshape(self, node, memory, new_shape):
         source = memory.format.shape
         if type(new_shape) is int:
@@ -474,8 +491,8 @@ class ArrayLowering:
         fmt = memory.word
         if isinstance(fmt, FloatFormat) and self.float_mode.name.startswith("STOCH_"):
             raise self.error(node, "stochastic quantization requires random state")
-        if isinstance(fmt, FixedFormat):
-            fmt = FixedFormat(
+        if isinstance(fmt, (FixedFormat, ComplexFixedFormat)):
+            fmt = type(fmt)(
                 fmt.int_bits + (prod(inner) - 1).bit_length(), fmt.frac_bits
             )
 
@@ -518,16 +535,18 @@ class ArrayLowering:
         product_fmt = (
             FloatFormat.of(float_binary("mul", a, b, QuantizationMode.TIES_EVEN))
             if floating
-            else FixedFormat.of(a * b)
+            else scalar_format(a * b)
         )
-        context = self.accumulators.get(type(product_fmt))
+        context = self.accumulators.get(FloatFormat if floating else FixedFormat)
         if context:
             fmt = context.format
+            if isinstance(product_fmt, ComplexFixedFormat):
+                fmt = ComplexFixedFormat(fmt.int_bits, fmt.frac_bits)
             mode = context.quantization
         elif floating:
             fmt, mode = product_fmt, self.float_mode
         else:
-            fmt = FixedFormat(
+            fmt = type(product_fmt)(
                 product_fmt.int_bits + (length - 1).bit_length(), product_fmt.frac_bits
             )
             mode = QuantizationMode.TRN

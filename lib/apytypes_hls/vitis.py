@@ -6,6 +6,7 @@ from ._c_common import emit_block, finish, input_ports, output_ports, temporary_
 from .ir import (
     BoolFormat,
     CompileError,
+    ComplexFixedFormat,
     FixedFormat,
     FloatFormat,
     Format,
@@ -36,6 +37,8 @@ _OVERFLOW = {"WRAP": "AP_WRAP", "SAT": "AP_SAT"}
 
 
 def _type(fmt: Format, *modes: str) -> str:
+    if isinstance(fmt, ComplexFixedFormat):
+        return f"std::complex<{_type(fmt.component)}>"
     if isinstance(fmt, IndexFormat):
         return "long long"
     if isinstance(fmt, BoolFormat):
@@ -87,7 +90,10 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
 
     headers = []
     reserved = {"ap_fixed", "ap_ufixed", "ap_int", "ap_uint"}
-    if FixedFormat in formats:
+    if ComplexFixedFormat in formats:
+        headers.append("#include <complex>")
+        reserved.add("std")
+    if FixedFormat in formats or ComplexFixedFormat in formats:
         headers.append("#include <ap_fixed.h>")
     if FloatFormat in formats:
         reserved.add("ap_float")
@@ -124,7 +130,11 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
     def scalar(op, name, args):
         fmt = op.result.format
         decl = f"    {_type(fmt)} {name}"
-        if op.opcode in _FLOAT_BINARY:
+        if op.opcode == "complex":
+            expr = f"{_type(fmt)}({args[0]}, {args[1]})"
+        elif op.opcode in ("real", "imag"):
+            expr = f"{args[0]}.{op.opcode}()"
+        elif op.opcode in _FLOAT_BINARY:
             # Convert before arithmetic: C++ promotions need not match APyTypes.
             left, right = (
                 arg if operand.format == fmt else f"{_type(fmt)}({arg})"
