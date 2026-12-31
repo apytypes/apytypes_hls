@@ -3,8 +3,10 @@
 import os
 import shutil
 import subprocess
+from array import array
 
 import apytypes as ap
+import numpy as np
 import pytest
 from apytypes import (
     APyFixed,
@@ -128,6 +130,44 @@ def test_array_factories_and_top_level_convolution():
     for v, ref in zip(k.evaluate(x=x), run(x)):
         assert v.is_identical(ref)
     assert "vout0[" in k.export_c("bambu")
+
+
+@pytest.mark.parametrize(
+    "cls", [APyFixedArray, APyFloatArray, ap.APyCFixedArray, ap.APyCFloatArray]
+)
+def test_from_array(cls):
+    data = np.array([[1.03125, -2.25], [0.125, 0.0]])
+    if cls in (ap.APyCFixedArray, ap.APyCFloatArray):
+        data = data + 0.75j
+
+    def run(x):
+        table = cls.from_array(data, 4, 4)
+        table[1, 1] = x
+        return table
+
+    x = cls.from_array(data, 4, 4)[0, 1]
+    expected = run(x)
+    k = hls.compile(run, inputs={"x": x})
+    data.fill(0)
+    assert k.evaluate(x=x).is_identical(expected)
+    assert k.operation_counts()["array"] == 1
+
+
+def test_from_array_keyword_and_static_arguments():
+    coeff = array("d", [0.5, -1.25])
+
+    def run():
+        return ap.APyFixedArray.from_array(ndarray=coeff, bits=8, frac_bits=4)
+
+    k = hls.compile(run, inputs={})
+    assert k.evaluate().is_identical(run())
+    assert "void run(" in k.export_cpp("vitis")
+
+    def dynamic(x):
+        return APyFixedArray.from_array(x, 4, 4)
+
+    with pytest.raises(hls.CompileError, match="static arguments"):
+        hls.compile(dynamic, inputs={"x": fixed([1, 2])})
 
 
 def test_large_memory_is_not_scalarized():

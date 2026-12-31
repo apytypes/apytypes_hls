@@ -30,7 +30,7 @@ Repository = "https://github.com/apytypes/apytypes_hls"
 
 [project.optional-dependencies]
 docs = ["sphinx>=8.1", "sphinx-gallery>=0.19", "furo>=2024.8.6"]
-test = ["pytest>=8"]
+test = ["pytest>=8", "numpy"]
 
 [tool.setuptools.packages.find]
 where = ["lib"]

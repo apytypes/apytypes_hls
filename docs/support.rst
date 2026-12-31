@@ -133,13 +133,18 @@ The compiler recognizes these forms with compile-time arguments:
      - ``APyCFloat(...)``, ``from_float``, ``from_number``, ``from_complex``,
        ``from_bits`` with a pair of component bit patterns
    * - All four corresponding array classes
-     - Direct construction, ``from_float``, ``zeros``, ``ones``.
+     - Direct construction, ``from_float``, ``from_array``, ``zeros``, ``ones``.
        Also ``from_complex`` on complex arrays and ``APyFloatArray.from_bits``.
 
 For real fixed-point constants use ``APyFixed.from_float``, not
 ``APyFixed.from_number`` or ``APyFixed.from_str``. Floating-point infinity
 and NaN constants work in replay, but not in Algorithmic C or the C
 floating-point exporters.
+
+For ``APyFixedArray.from_array(coeff, 4, 12)``, define ``coeff`` outside
+the kernel as a NumPy array, ``array.array`` or ``memoryview``. The compiler
+converts the captured data at compile time. The resulting local array is
+writable. Use an APyTypes array port for data that changes at runtime.
 
 A bounded runtime integer can supply the data argument of ``APyFixed(...)``
 (raw bits), ``APyFixed.from_float``, ``APyFloat.from_float`` or
@@ -172,9 +177,8 @@ and ``APyCFloatArray``. Shapes must be static and nonempty. See
      - Not yet supported
    * - Create or copy
      - ``apytypes.zeros``, ``ones``, ``zeros_like``, ``ones_like``,
-       ``x.copy()`` and captured read-only arrays
-     - ``eye``, ``identity``, ``full``, ``arange``, ``from_array``,
-       ``to_numpy()``
+       ``from_array`` on captured data, ``x.copy()`` and captured read-only arrays
+     - ``eye``, ``identity``, ``full``, ``arange``, ``to_numpy()``
    * - Read and write
      - ``x[i, j]``, negative indices, fixed-length slices, one ellipsis,
        slice assignment with matching word format

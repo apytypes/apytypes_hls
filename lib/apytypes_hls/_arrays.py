@@ -39,12 +39,14 @@ from .ir import (
 )
 
 ARRAY_TYPES = (APyFixedArray, APyCFixedArray, APyFloatArray, APyCFloatArray)
+FROM_ARRAY_CONSTRUCTORS = tuple(cls.from_array for cls in ARRAY_TYPES)
 ARRAY_CONSTRUCTORS = (
     apytypes.zeros,
     apytypes.ones,
     apytypes.zeros_like,
     apytypes.ones_like,
     *ARRAY_TYPES,
+    *FROM_ARRAY_CONSTRUCTORS,
     APyCFloatArray.from_float,
     APyCFloatArray.from_complex,
     APyCFloatArray.zeros,

@@ -8,6 +8,7 @@ import operator
 import sys
 import textwrap
 import types
+from array import array
 from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ from apytypes import (
 from ._arrays import (
     ARRAY_CONSTRUCTORS,
     ARRAY_TYPES,
+    FROM_ARRAY_CONSTRUCTORS,
     Accumulator,
     ArrayLowering,
     check_directives,
@@ -2306,6 +2308,7 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
         if base in ARRAY_TYPES and node.attr in (
             "zeros",
             "ones",
+            "from_array",
             "from_float",
             "from_complex",
             "from_bits",
@@ -2636,7 +2639,18 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                 )
             return indices
 
-        def argument(arg):
+        def argument(arg, key):
+            # Only expose captured buffers to from_array, never as kernel values.
+            if (
+                key in (0, "ndarray")
+                and any(callee is fn for fn in FROM_ARRAY_CONSTRUCTORS)
+                and isinstance(arg, ast.Name)
+                and arg.id not in self.env
+            ):
+                data = self.constants.get(arg.id)
+                ndarray = getattr(sys.modules.get("numpy"), "ndarray", None)
+                if type(data) in (array, memoryview, ndarray):
+                    return data
             if (
                 (
                     callee is apytypes.convolve
@@ -2648,8 +2662,8 @@ class _Frontend(ArrayLowering, ast.NodeVisitor):
                 return arg.value
             return self.visit(arg)
 
-        args = [argument(a) for a in node.args]
-        kwargs = {kw.arg: argument(kw.value) for kw in node.keywords}
+        args = [argument(a, i) for i, a in enumerate(node.args)]
+        kwargs = {kw.arg: argument(kw.value, kw.arg) for kw in node.keywords}
         if callee is slice:
             return slice(*args, **kwargs)
         if callee is abs:
