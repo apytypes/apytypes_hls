@@ -265,6 +265,13 @@ class _Emitter:
             return self.node(fmt.bits, f"neg({self.resize(x, fmt.bits)})")
         if code == "mul":
             return self.node(fmt.bits, f"smul({x}, {self.values[op.operands[1]]})")
+        if code == "div":
+            y = self.values[op.operands[1]]
+            num = self.resize(self.pad(x, y.width), fmt.bits)
+            den = self.resize(y, fmt.bits)
+            quotient = self.node(fmt.bits, f"sdiv({num}, {den})")
+            nonzero = self.node(1, f"or_reduce({y})")
+            return self.select(nonzero, quotient, self.literal(fmt.bits, 0))
         if code in ("add", "sub"):
             a, b = (self.align(v, fmt.frac_bits, fmt.bits) for v in op.operands)
             return self.node(fmt.bits, f"{code}({a}, {b})")

@@ -62,5 +62,6 @@ for name, text in kernel.export_project("xls").items():
 # beside the input. Branches become selects and loops are fully expanded,
 # so a large trip count can produce a large circuit. Boolean ports use
 # one bit. Fixed-point casts support the same rounding modes as the
-# :doc:`integer C backend </portable>` with ``WRAP`` or ``SAT``. The exporter
-# rejects floating point, division and unsupported cast policies.
+# :doc:`integer C backend </portable>` with ``WRAP`` or ``SAT``. Real division
+# scales the numerator before signed integer division (``sdiv``). The exporter
+# rejects floating point, complex division and unsupported cast policies.

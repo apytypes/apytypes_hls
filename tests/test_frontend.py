@@ -81,8 +81,7 @@ def test_constants_and_static_format_expressions():
     for raw in range(16):
         x = APyFixed(raw, 2, 2)
         assert kernel.evaluate(x=x).is_identical(arithmetic(x))
-    with pytest.raises(hls.CompileError, match="div"):
-        kernel.export_cpp()
+    assert " / " in kernel.export_cpp()
 
 
 def test_shift_moves_point_without_losing_bits():

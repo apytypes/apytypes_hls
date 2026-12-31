@@ -148,9 +148,27 @@ def _pack(fmt, value):
     return int(value) & ((1 << fmt.bits) - 1)
 
 
+def test_division_precision_and_zero():
+    def divide(x, y):
+        return x / y
+
+    fmt = hls.FixedFormat(3, 5)
+    kernel = hls.compile(divide, inputs={"x": fmt, "y": fmt})
+    module = kernel.to_mlir()
+    assert kernel.output.format == hls.FixedFormat(9, 8)
+    x, y = fmt.from_float(-1), fmt.from_float(3)
+    expected = APyFixed(-85, 9, 8)
+    assert kernel.evaluate(x=x, y=y).is_identical(expected)
+    assert interpret(module, x, y)[0].is_identical(expected)
+    with pytest.raises(ZeroDivisionError):
+        kernel.evaluate(x=x, y=fmt.from_bits(0))
+    with pytest.raises(ZeroDivisionError):
+        interpret(module, x, fmt.from_bits(0))
+
+
 def test_portable_vectors():
     # Compare against the same packed APyTypes oracles as the XLS RTL tests.
-    for kernel, cases in _xls_vectors():
+    for kernel, cases in _xls_vectors(include_zero_divisors=False):
         module = parse_module(kernel.export_mlir())
         for raw, expected in cases:
             args = [

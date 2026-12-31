@@ -143,6 +143,19 @@ def emit_cpp(kernel: Kernel, *, allow_flush_to_zero: bool = False) -> str:
             expr = f"{left} {_FLOAT_BINARY[op.opcode]} {right}"
         elif op.opcode in ("fcast", "from_index"):
             expr = f"{_type(fmt)}({args[0]})"
+        elif op.opcode == "div":
+            # range() is unsigned: restore the operand sign before widening.
+            a, b = (v.format.bits for v in op.operands)
+            lines.extend(
+                [
+                    f"    ap_int<{fmt.bits}> {name}_num = ap_int<{a}>({args[0]}.range());",
+                    f"    ap_int<{b}> {name}_den = {args[1]}.range();",
+                    f"{decl} = 0;",
+                    f"    if ({name}_den != 0)",
+                    f"        {name}.range() = ({name}_num << {b}) / {name}_den;",
+                ]
+            )
+            return
         elif op.opcode in _BINARY:
             expr = f"{args[0]} {_BINARY[op.opcode]} {args[1]}"
         elif op.opcode in ("neg", "pos", "fneg", "fpos"):

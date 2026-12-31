@@ -21,6 +21,21 @@ Stochastic rounding is not supported.
 A :class:`~apytypes_hls.CompileError` identifies the
 offending source location when available.
 
+Real fixed-point division
+-------------------------
+
+For signed raw integers ``A`` and ``B``, the raw quotient of ``a / b`` is
+``(A * 2**b.bits) / B`` truncated toward zero. All hardware exporters
+widen before dividing. The result has ``a.int_bits + b.frac_bits + 1``
+integer bits and ``a.frac_bits + b.int_bits`` fractional bits. The extra
+sign bit accommodates the most negative numerator divided by a raw -1.
+Cast modes apply to subsequent casts, not to the division itself.
+
+Replay raises ``ZeroDivisionError`` for a zero divisor. Hardware cannot
+raise Python exceptions and produces a zero quotient instead. To specify a
+fallback for both, use an explicit guard such as
+``return x if y == 0 else (x / y).cast(x.int_bits, x.frac_bits)``.
+
 Complex fixed point
 -------------------
 

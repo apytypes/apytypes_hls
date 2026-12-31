@@ -84,7 +84,7 @@ def test_unsupported_kernel(target):
         return x.cast(1, 63, overflow=OverflowMode.SAT)
 
     for func, fmt, reason in [
-        (divide, F(3, 2), "div"),
+        (divide, F(16, 16), "65 bits"),
         (square, F(20, 13), "66 bits"),
         (square, F(40, 25), "65 bits"),
         (jam, F(3, 2), "JAM"),
@@ -99,7 +99,87 @@ def test_unsupported_kernel(target):
         filter_kernel().export_project("unknown")
 
 
-def _vectors():
+def _division_vectors(*, include_zero_divisors=True):
+    def divide(x, y):
+        return x / y
+
+    def narrowed(x, y):
+        return (x / y).cast(2, 2, Q.RND_CONV, OverflowMode.SAT)
+
+    for fn, a, b in [
+        (divide, F(3, 5), F(3, 5)),
+        (divide, F(-1, 5), F(5, -2)),
+        (divide, F(1, 0), F(1, 0)),
+        (divide, F(16, 16), F(15, 16)),
+        (narrowed, F(2, 2), F(2, 1)),
+    ]:
+        kernel = hls.compile(fn, inputs={"x": a, "y": b})
+        if a.bits <= 4:
+            pairs = product(range(1 << a.bits), range(1 << b.bits))
+        else:
+            pairs = product((*_edges(a), 32, 224), (*_edges(b), 96, 160))
+        cases = []
+        for i, j in pairs:
+            # Hardware returns zero for a zero divisor; Python raises instead.
+            if not j and not include_zero_divisors:
+                continue
+            raw = fn(a.from_bits(i), b.from_bits(j)).to_bits() if j else 0
+            cases.append(((i, j), raw))
+        yield kernel, cases
+
+
+@pytest.mark.parametrize("target", ["catapult", "vitis"])
+def test_cpp_division(tmp_path, target):
+    ac = target == "catapult"
+    include = "AC_FIXED_INCLUDE" if ac else "AP_FIXED_INCLUDE"
+    if not os.getenv(include):
+        pytest.skip(f"set {include} to simulate division")
+    source = ["#include <iostream>"]
+    calls = ["int main() { unsigned long long i, j;"]
+    vectors, expected = [], []
+    for index, (kernel, cases) in enumerate(_division_vectors()):
+        name = f"divide_{index}"
+        source.append(replace(kernel, name=name).export_cpp(target))
+        calls.append(f"for (int k = 0; k < {len(cases)}; ++k) {{ std::cin >> i >> j;")
+        for v, raw in zip(kernel.inputs, ("i", "j")):
+            w, integer = v.format.bits, v.format.int_bits
+            if ac:
+                calls.append(
+                    f"ac_fixed<{w}, {integer}> {v.name}; "
+                    f"{v.name}.set_slc(0, ac_int<{w}, false>({raw}));"
+                )
+            else:
+                calls.append(
+                    f"ap_fixed<{w}, {integer}> {v.name}; {v.name}.range() = {raw};"
+                )
+        width = kernel.output.format.bits
+        bits = f"slc<{width}>(0)" if ac else "range()"
+        calls.append(f"std::cout << {name}(x, y).{bits}.to_uint64() << ' '; }}")
+        for (i, j), raw in cases:
+            vectors.append(f"{i} {j}")
+            expected.append((width, raw))
+    path, exe = tmp_path / "host.cpp", tmp_path / "host.exe"
+    path.write_text("\n".join([*source, *calls, "}"]), encoding="utf-8")
+    subprocess.run(
+        [
+            os.getenv("CXX", "g++"),
+            "-std=c++14",
+            "-I",
+            os.environ[include],
+            path,
+            "-o",
+            exe,
+        ],
+        check=True,
+    )
+    actual = subprocess.check_output([exe], input="\n".join(vectors), text=True)
+    for value, (width, raw) in zip(actual.split(), expected, strict=True):
+        assert int(value) & ((1 << width) - 1) == raw
+
+
+def _vectors(*, include_zero_divisors=True):
+    yield from _division_vectors(include_zero_divisors=include_zero_divisors)
+
     def datapath(v0, y):
         p = (v0 << 1) * (y >> 1)
         return (0.25 - p + (-v0)).cast(2, 1)
@@ -438,11 +518,11 @@ def _xls_testbench(kernel, cases):
     return "\n".join([*lines, "end", "endmodule", ""])
 
 
-def _xls_vectors():
+def _xls_vectors(*, include_zero_divisors=True):
     yield filter_kernel(), [((40, 8, 8), 28)]
     yield _xls_array_vectors()
     yield _xls_complex_vectors()
-    yield from _vectors()
+    yield from _vectors(include_zero_divisors=include_zero_divisors)
 
     def signed_count(n):
         with hls.max_iterations(8):

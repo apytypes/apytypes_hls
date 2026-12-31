@@ -17,13 +17,13 @@ Constant shifts copy the stored bits between types with different binary
 points. Constants use raw slices, including for values wider than 64 bits.
 
 The exporter supports unary signs, addition, subtraction, multiplication,
-constant shifts and casts. Use ``WRAP`` or ``SAT`` with ``TRN``, ``TRN_ZERO``,
+real division, constant shifts and casts. Use ``WRAP`` or ``SAT`` with ``TRN``, ``TRN_ZERO``,
 ``RND``, ``RND_ZERO``, ``RND_INF``, ``RND_MIN_INF``, ``RND_CONV`` or
 ``RND_CONV_ODD`` and their equivalent :class:`~apytypes.QuantizationMode` names.
 For ``TO_POS`` or ``TO_AWAY``, Bambu falls back to portable C99; explicit
 Algorithmic C and Catapult exports reject these modes. A saturating cast
-that loses high bits during APyTypes alignment is rejected. Fixed-point
-division is not supported.
+that loses high bits during APyTypes alignment is rejected. Real division
+uses widened signed ``ac_int`` slices to preserve the APyTypes quotient.
 
 .. _ac-float:
 
@@ -81,13 +81,15 @@ return type. For example, multiplying two 40-bit values produces an
 before the multiplication can change the numerical result.
 
 The integer C backend supports constants, unary signs, addition, subtraction,
-multiplication, constant shifts and casts. Both ``WRAP`` and ``SAT`` support
+multiplication, real division, constant shifts and casts. Both ``WRAP`` and ``SAT`` support
 ``TO_NEG``, ``TO_ZERO``, ``TO_POS``, ``TO_AWAY``, ``TIES_NEG``, ``TIES_POS``,
 ``TIES_ZERO``, ``TIES_AWAY``, ``TIES_EVEN``, ``TIES_ODD`` and their fixed-point
 aliases. For saturating casts that increase the fractional width, the
 source width plus the added fractional bits must also fit in 64 bits.
 APyTypes 0.5.1 can lose high bits before saturation beyond this limit.
-Division and unsupported casts raise :class:`~apytypes_hls.CompileError`.
+Division uses unsigned magnitudes and restores the sign after truncation.
+The full quotient (sum of operand widths plus one) must fit in 64 bits.
+Unsupported casts raise :class:`~apytypes_hls.CompileError`.
 
 Floating-point projects
 -----------------------

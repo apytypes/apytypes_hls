@@ -8,7 +8,7 @@ Fixed-point operations
 ----------------------
 
 The exporter handles signed fixed-point constants, unary signs, addition,
-subtraction, multiplication, constant shifts and casts. A shift copies the
+subtraction, multiplication, real division, constant shifts and casts. A shift copies the
 raw bit range into a differently scaled type instead of shifting the stored word.
 
 Each :class:`~apytypes.QuantizationMode` below works with both supported
@@ -42,7 +42,9 @@ Each :class:`~apytypes.QuantizationMode` below works with both supported
      - TIES_EVEN
      - AP_RND_CONV
 
-Fixed-point division and unmapped cast policies raise
+Real division uses widened signed ``ap_int`` operands so that the native
+``ap_fixed`` division operator cannot discard fractional bits.
+Unmapped cast policies raise
 :class:`~apytypes_hls.CompileError` at export.
 
 .. _vitis-float:

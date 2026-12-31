@@ -192,6 +192,16 @@ unary signs, addition, subtraction, multiplication, division, constant shifts
 and casts. Shifts move the binary point without changing the stored bits.
 Python numeric operands are converted to the other operand's format.
 
+All hardware backends support real fixed-point division. The quotient
+`a / b` has `a.bits + b.bits + 1` bits, including `a.frac_bits + b.int_bits`
+fractional bits. The numerator is widened before division and the quotient
+truncates toward zero. For example, dividing 1 by 3 with two
+`FixedFormat(3, 5)` inputs produces 85/256 in `FixedFormat(9, 8)`.
+The full quotient must fit the backend even if cast immediately.
+A zero divisor raises `ZeroDivisionError` in replay; generated hardware
+returns a zero quotient. Guard the division explicitly if zero is a valid
+input and replay must match hardware.
+
 Casts default to `TRN` and `WRAP`. APyTypes 0.5.1 has no public getters for
 ambient fixed-point cast settings. When compiling under a different entry
 policy, pass `quantization=` and/or `overflow=` to `hls.compile`. Inline
@@ -356,7 +366,7 @@ Use `kernel.export_xls()` for [Google XLS](https://google.github.io/xls/) IR
 alone. XLS preserves exact bit widths, including products wider than 64 bits.
 It lowers branches to selects and fully expands bounded loops. The
 [XLS example](examples/xls.py) covers the fixed-point filter; this backend
-does not support division or floating point.
+does not support floating point.
 
 The [export gallery](https://apytypes.github.io/apytypes_hls/auto_examples/)
 shows the generated files for each target. Run any of the standalone
@@ -389,7 +399,7 @@ generated Verilog with Icarus and compares raw output bits with APyTypes.
 
 For fixed point, Vitis export supports `WRAP` and `SAT` with `TRN`, `TRN_ZERO`, `RND`,
 `RND_ZERO`, `RND_INF`, `RND_MIN_INF` and `RND_CONV` and their equivalent
-APyTypes names. It rejects division and unmapped policies rather than
+APyTypes names. It rejects unmapped policies rather than
 assuming C++ expression semantics match APyTypes.
 
 Vitis floating-point export is off by default because

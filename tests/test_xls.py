@@ -78,21 +78,31 @@ def test_control_flow_and_signedness():
     assert "sel(" in ir and "zero_ext(" in ir
 
 
-def test_unsupported_xls_operations():
-    def divide(x):
-        return x if x == 0 else x / x
+def test_signed_division():
+    def divide(x, y):
+        return x / y
 
+    kernel = hls.compile(divide, inputs={"x": F(22, 18), "y": F(12, 28)})
+    assert kernel.output.format == F(51, 30)
+    ir = kernel.export_xls()
+    assert "bits[40] = literal(value=0x0)" in ir
+    assert "bits[80] = concat(x," in ir
+    assert "sign_ext(y, new_bit_count=81)" in ir
+    assert "bits[81] = sdiv(" in ir
+    assert "or_reduce(y)" in ir and "sel(" in ir
+
+
+def test_unsupported_xls_operations():
     def jam(x):
         return x.cast(2, 1, QuantizationMode.JAM)
 
     def positive(x):
         return x > 0
 
-    for fn, reason in [(divide, "div"), (jam, "JAM")]:
-        kernel = hls.compile(fn, inputs={"x": F(3, 2)})
-        with pytest.raises(hls.CompileError, match=reason) as exc:
-            kernel.export_xls()
-        assert exc.value.location is not None
+    kernel = hls.compile(jam, inputs={"x": F(3, 2)})
+    with pytest.raises(hls.CompileError, match="JAM") as exc:
+        kernel.export_xls()
+    assert exc.value.location is not None
     kernel = hls.compile(positive, inputs={"x": hls.FloatFormat(5, 10)})
     with pytest.raises(hls.CompileError, match="floating"):
         kernel.export_project("xls")

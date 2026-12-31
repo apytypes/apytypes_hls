@@ -99,8 +99,8 @@ def test_guard_return_is_lazy_and_sample_independent():
     for raw in range(32):
         x = fmt.from_bits(raw)
         assert kernel.evaluate(x=x).is_identical(reciprocal(x))
-    with pytest.raises(hls.CompileError, match="div"):
-        kernel.export_cpp("vitis")
+    cpp = kernel.export_cpp("vitis")
+    assert cpp.index("else {") < cpp.index(" / ")
 
 
 def test_branch_locals_and_exact_comparison():

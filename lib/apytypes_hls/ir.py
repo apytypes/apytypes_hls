@@ -1114,7 +1114,7 @@ class Kernel:
         Raises
         ------
         :exc:`~apytypes_hls.CompileError`
-            If the kernel uses floating point, fixed-point division or an unsupported cast.
+            If the kernel uses floating point, complex division or an unsupported cast.
         """
         from .xls import emit_ir
 

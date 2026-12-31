@@ -64,6 +64,22 @@ class _Emitter:
         self.lines.append(f"    {ctype or _uint(self.word)} {name} = {expr};{suffix}")
         return name
 
+    def divide(self, op: Operation, name: str, args: list[str], *, exact: bool) -> str:
+        # Divide unsigned magnitudes, then restore the sign for truncation
+        # toward zero. Neither a negative left shift nor signed overflow is
+        # defined in C99. _BitInt inputs aren't sign-extended to the carrier.
+        x, y = args
+        a, b = (v.format.bits for v in op.operands)
+        wide = _bitint(op.result.format.bits) if exact else _uint(self.word)
+        sx = f"({x} >> {(a if exact else self.word) - 1})"
+        sy = f"({y} >> {(b if exact else self.word) - 1})"
+        num = self.let(name + "_num", f"({wide})({sx} ? -{x} : {x}) << {b}", ctype=wide)
+        den = self.let(
+            name + "_den", f"{sy} ? -{y} : {y}", ctype=_bitint(b) if exact else ""
+        )
+        q = self.let(name + "_quot", f"{den} ? {num} / {den} : 0u", ctype=wide)
+        return f"({sx} != {sy}) ? -{q} : {q}"
+
     def round(self, name: str, x: str, drop: int, mode: str) -> str:
         """Round x / 2**drop via floor plus a possible one-ULP increment."""
         negative = f"({x} >> {self.word - 1})"
@@ -237,9 +253,12 @@ def emit_c(kernel: Kernel, target: str, *, force_c99: bool = False) -> str:
     def scalar(op, name, args):
         # from_index first produces an exact Q(bits,0) integer. Assignment
         # to an unsigned carrier gives its two's-complement representation.
-        expr = (
-            args[0] if op.opcode == "from_index" else emitter.expression(op, name, args)
-        )
+        if op.opcode == "from_index":
+            expr = args[0]
+        elif op.opcode == "div":
+            expr = emitter.divide(op, name, args, exact=bitint)
+        else:
+            expr = emitter.expression(op, name, args)
         emitter.let(
             name,
             expr,

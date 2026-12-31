@@ -101,6 +101,21 @@ def emit_cpp(kernel: Kernel, target: str) -> str:
                 [f"{decl};", f"    {name}.set_slc(0, {args[0]}.slc<{fmt.bits}>(0));"]
             )
             return
+        if op.opcode == "div":
+            # Signed slices preserve the raw operands even for negative
+            # fractional widths. Scale before dividing, not after truncation.
+            a, b = (v.format.bits for v in op.operands)
+            wide = f"ac_int<{fmt.bits}, true>"
+            lines.extend(
+                [
+                    f"    {wide} {name}_num = {args[0]}.slc<{a}>(0);",
+                    f"    ac_int<{b}, true> {name}_den = {args[1]}.slc<{b}>(0);",
+                    f"{decl} = 0;",
+                    f"    if ({name}_den != 0)",
+                    f"        {name}.set_slc(0, {wide}(({name}_num << {b}) / {name}_den));",
+                ]
+            )
+            return
         if op.opcode == "complex":
             expr = f"{_type(fmt)}({args[0]}, {args[1]})"
         elif op.opcode in ("real", "imag", "conj"):
